@@ -56,7 +56,7 @@ test('nonstop orders guide only the passing service and do not create transfers'
 test('station visibility trims the sample route and keeps name overrides separate',()=>{
   const data=initialise(exampleNetwork()),line=data.lines[0];
   const [a,b,c]=line.entries;
-  a.hidden=true;
+  line.hiddenStations=[a.id];
   c.nameMode='Hide';
   const geo=geometry(data,{});
   assert.equal(geo.routes.get(line)[0],b.id);
@@ -65,14 +65,86 @@ test('station visibility trims the sample route and keeps name overrides separat
   const svg=mapContents(data,geo,{labels:true,fontSize:13,badges:true});
   assert.doesNotMatch(svg,/West End|>Museum<\/text>/);
   assert.match(svg,/>Ashfield<\/text>/);
-  for (const s of line.entries.slice(1,-1)) s.hidden=true;
+  line.hiddenStations=line.entries.slice(0,-1).map(s=>s.id);
   assert.ok(!geometry(data,{}).lines.includes(line));
+});
+
+test('a shared stop stays visible on other lines when hidden on one',()=>{
+  const data=initialise(exampleNetwork()),[a,,,d]=data.lines;
+  const museum=data.byId.get(3);
+  const original=geometry(data,{});
+  assert.deepEqual(original.services.get(museum),[a,d]);
+  a.hiddenStations=[museum.id];
+  const hidden=geometry(data,{});
+  assert.deepEqual(hidden.services.get(museum),[d]);
+  assert.ok(!hidden.routes.get(a).includes(museum.id));
+  assert.deepEqual(hidden.routes.get(d),original.routes.get(d));
+  assert.equal(hidden.paths.get(a),original.paths.get(a));
+  assert.equal(hidden.paths.get(d),original.paths.get(d));
+  assert.match(mapContents(data,hidden,{labels:true,fontSize:13}),/>Museum<\/text>/);
+  d.hiddenStations=[museum.id];
+  assert.ok(!geometry(data,{}).stops.includes(museum));
+  a.hiddenStations=[];
+  assert.deepEqual(geometry(data,{}).services.get(museum),[a]);
+});
+
+test('station style changes ordinary stops independently of line strokes and interchanges',()=>{
+  const data=initialise(exampleNetwork()),line=data.lines[0];
+  const render=()=>mapContents(data,geometry(data,{}),{fontSize:13,labels:true});
+  const transfer=svg=>svg.match(/<g data-station="2"[^]*?<\/g>/)[0];
+  const original=render();
+  line.stationStyle='Square';
+  const square=render();
+  assert.match(square,/<rect [^>]*fill="#ffffff" stroke="#000000"/);
+  assert.equal(transfer(square),transfer(original));
+  assert.equal(square.split('<g data-station=')[0],original.split('<g data-station=')[0]);
+  line.stationStyle='Solid';
+  assert.match(render(),/<circle [^>]*fill="#2864ed" stroke="#ffffff"/);
+  Object.assign(line,line.initial);
+  assert.equal(render(),original);
+});
+
+test('individual markers override line styles and shared symbols until cleared',()=>{
+  const data=initialise(exampleNetwork()),[a,,,d]=data.lines;
+  const museum=data.byId.get(3),end=data.byId.get(1);
+  const render=()=>mapContents(data,geometry(data,{}),{fontSize:13,labels:true});
+  const marker=s=>render().split(`<g data-station="${s.i}"`)[1].split('</g>')[0];
+  a.stationStyle='Square';
+  const initial=render();
+  end.styleOverride={style:'Black dot',source:a.i};
+  museum.styleOverride={style:'Solid',source:d.i};
+  assert.match(marker(end),/fill="#000000" stroke="#ffffff"/);
+  assert.match(marker(museum),new RegExp(`fill="${d.colour}"`));
+  assert.match(marker(data.byId.get(2)),/<rect/);
+  d.colour='#123456';
+  assert.match(marker(museum),/fill="#123456"/);
+  d.colour=d.initial.colour;
+  museum.styleOverride={style:'Interchange box',source:a.i};
+  assert.match(marker(museum),/<rect/);
+  museum.styleOverride=end.styleOverride=null;
+  assert.equal(render(),initial);
 });
 
 test('invalid inputs fail without a partial map',()=>{
   assert.throws(()=>network(1,1),/two distinct/);
   assert.throws(()=>parseNetwork([input([stop(0),{type:'go-to-station'}])]),/coordinates/);
   assert.throws(()=>parseNetwork([input([stop(1),stop(2)]),input([stop(2),{...stop(3),'destination-id':1}])]),/Conflicting/);
+});
+
+test('north at top right turns sample shapes and geographic tracks clockwise',()=>{
+  const data=initialise(exampleNetwork());
+  const [a,b]=data.lines;
+  const opts={northRight:true,river:true,labels:true,legend:true,fontSize:15};
+  const geo=geometry(data,opts);
+  assert.deepEqual(geo.mapBox,{x:0,y:0,w:720,h:1040});
+  assert.deepEqual(geo.positions.get(1),[410,86]);
+  assert.match(geo.paths.get(a),/^M410 86 L410 188/);
+  assert.match(mapContents(data,geo,opts),/translate\(720 0\) rotate\(90\)/);
+  assert.ok(geo.legend.every(entry=>entry.x>=720));
+  b.routing='Geographic';
+  b.track=[[[123,456]]];
+  assert.match(geometry(data,opts).paths.get(b),/L264 123/);
+  assert.deepEqual(geometry(data,{}).positions.get(1),[86,310]);
 });
 
 test('mixed geographic and diagrammatic lines share one station and track paths',()=>{

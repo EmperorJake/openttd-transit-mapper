@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,6 +7,7 @@ from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 import numpy as np
+from PIL import Image, ImageColor
 from cli import json_metro_map as metro, metro_save
 from metro_editor import from_save, load_project, line_details, trim_edges
 import mapper
@@ -102,6 +104,30 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(project.render(self.state,"svg"),svg.read_bytes())
             self.assertIn(b'id="water"',svg.read_bytes())
 
+    def test_north_top_right_rotates_network_and_water_before_labelling(self):
+        project=load_project([{"name":"test.json","data":service("Train","train",[1,2,3,2])}],b"")
+        project.evidence=metro_save.SaveEvidence(self.water,{}, {},0,())
+        for routing in ("Diagrammatic","Geographic"):
+            state={**self.state,"lines":{"0":{"routing":routing}}}
+            original=project.render(state,"preview")
+            rotated={**state,"options":{"northRight":True}}
+            svg=project.render(rotated,"preview")
+            def positions(markup):
+                root=ET.fromstring(markup)
+                self.assertIsNotNone(root.find(".//*[@id='line-legend']"))
+                self.assertFalse(root.findall(".//{*}text[@transform]"))
+                return np.array([[float(c.get("cx")),float(c.get("cy"))]
+                                 for c in root.findall(".//*[@data-station-id]/{*}circle")])
+            before,after=positions(original),positions(svg)
+            self.assertEqual(len(after),3)
+            np.testing.assert_allclose(after-after[0],(before-before[0])[:,::-1]*[-1,1],atol=.01)
+            self.assertEqual(original,project.render(state,"preview"))
+        # The asymmetric save has water to the right. After a clockwise turn
+        # it must be below the stations, even with unequal map scales.
+        image=Image.open(BytesIO(project.render(rotated,"png")))
+        self.assertEqual(image.getpixel((55,200)),ImageColor.getrgb(metro.BG))
+        self.assertEqual(image.getpixel((55,int(max(after[:,1]))-10)),ImageColor.getrgb(metro.WATER))
+
     def test_styles_labels_visibility_and_routing(self):
         project = self.project
         project.evidence = metro_save.SaveEvidence(self.water, {}, {}, 0, (),
@@ -137,6 +163,54 @@ class RenderTests(unittest.TestCase):
         project=load_project(doc,b"")
         self.assertEqual(project.lines[0].edges,{(1,5),(5,6)})
 
+    def test_station_styles_keep_line_and_interchange_independent(self):
+        # Station 6 is an intermediate tram dot by default. Station 3 is shared.
+        styles = {
+            "Auto": ("circle","#234567","#234567"),
+            "Solid": ("circle","#234567","#ffffff"),
+            "Coloured circle": ("circle",metro.BG,"#234567"),
+            "Black circle": ("circle","#ffffff","#000000"),
+            "Black dot": ("circle","#000000","#ffffff"),
+            "Square": ("rect","#ffffff","#000000"),
+        }
+        for style,(shape,fill,stroke) in styles.items():
+            with self.subTest(style=style):
+                edit=dict(stationStyle=style,colour="#234567",style="Dashed",width=4)
+                state={**self.state,"lines":{"3":edit}}
+                svg=self.project.render(state,"preview")
+                root=ET.fromstring(svg)
+                mark=root.find(".//*[@data-station-id='6']/{*}"+shape)
+                self.assertEqual((mark.get("fill"),mark.get("stroke")),(fill,stroke))
+                interchange=root.find(".//*[@data-station-id='3']/{*}rect")
+                self.assertEqual(interchange.get("stroke"),metro.INK)
+                line=root.find(".//*[@data-line='3']/{*}polyline")
+                self.assertEqual(line.get("stroke-dasharray"),"12 9")
+                self.assertEqual(line.get("stroke-width"),"4")
+                self.assertNotIn(b'>Stop 6</text>',svg)
+
+    def test_station_overrides_take_priority_without_changing_connections(self):
+        state = {**self.state, "lines":{"3":{"stationStyle":"Square"}}}
+        original = self.project.render(state,"svg")
+        state["stationStyles"] = {
+            "6":{"style":"Solid","colour":"#124578"},
+            "3":{"style":"Interchange circle","colour":"#124578"},
+            "2":{"style":"Square","colour":"#124578"},
+        }
+        for output in ("preview","svg"):
+            root = ET.fromstring(self.project.render(state,output))
+            def marker(sid):
+                return root.find(f".//*[@data-station-id='{sid}']")
+            self.assertEqual(marker(6).find("{*}circle").get("fill"),"#124578")
+            self.assertEqual(marker(7).find("{*}rect").get("rx"),"1")
+            self.assertEqual(len(marker(3).findall("{*}circle")),2)
+            self.assertEqual(marker(2).find("{*}rect").get("rx"),"1")
+            self.assertIsNone(marker(2).find("{*}circle"))
+        state["lines"]["3"]["hiddenStations"]=[6]
+        self.assertNotIn(b'data-station-id="6"',self.project.render(state,"svg"))
+        state["lines"]["3"]["hiddenStations"]=[]
+        state["stationStyles"].clear()
+        self.assertEqual(original,self.project.render(state,"svg"))
+
     def test_labels_override_tram_dots_and_global_default(self):
         state = {**self.state, "stationLabels":{"6":True, "2":False}}
         for output in ("preview","svg"):
@@ -155,7 +229,8 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(trim_edges(edges,{3}),edges)
         loop = {(1,2),(2,3),(1,3)}
         self.assertEqual(trim_edges(loop,{2}),loop)
-        state = {**self.state,"hiddenStations":[1,6]}
+        state = {**self.state,"lines":{"0":{"hiddenStations":[1]},"1":{"hiddenStations":[1]},
+                                     "3":{"hiddenStations":[6]}}}
         svg = self.project.render(state,"preview")
         self.assertNotIn(b'data-station-id="1"',svg)
         self.assertNotIn(b'data-station-id="6"',svg)
@@ -163,6 +238,27 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn(b'>Ferry</text>',svg)
         self.assertIn(b'data-line="3"',svg)
         self.assertIn(b'data-station-id="1"',self.project.render(self.state,"preview"))
+
+    def test_shared_stop_visibility_by_line(self):
+        project=load_project([{"name":"routes.json","data":{"groups":[
+            service("A","train",[1,2,3,2]),service("B","train",[2,4,5,4])
+        ]}}],b"")
+        for routing in ("Diagrammatic","Geographic"):
+            for owner in (0,1):  # internal stop on A, terminus on B
+                lines={str(i):dict(routing=routing,hiddenStations=[2] if i==owner else []) for i in (0,1)}
+                state={**self.state,"lines":lines}
+                for output in ("preview","svg"):
+                    svg=project.render(state,output)
+                    marker=ET.fromstring(svg).find(".//*[@data-station-id='2']/{*}circle")
+                    self.assertEqual(marker.get("stroke"),project.lines[1-owner].color)
+                    self.assertIn(b'>Stop 2</text>',svg)
+                    self.assertNotIn(b'>Interchange</text>',svg)
+                    if output=="preview":
+                        self.assertIn(b'data-line="0"',svg)
+                        self.assertIn(b'data-line="1"',svg)
+        self.assertIn(b'>Interchange</text>',project.render(self.state,"svg"))
+        lines["0"]["hiddenStations"]=[2]
+        self.assertNotIn(b'data-station-id="2"',project.render(state,"svg"))
 
     def test_pass_points_follow_route_order_and_are_optional(self):
         for mode,kind in (("train","Waypoint"),("ship","Buoy")):

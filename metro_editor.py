@@ -201,7 +201,7 @@ class EditorCanvas(metro.Canvas):
         if self.output == "preview":
             self.svg.append(f'<g data-line="{line.index}">')
         self.stroke(path, line.color, width, dash)
-        if line.style == "Double" or line.category == "HSR / Railway":
+        if line.style == "Double":
             self.stroke(path, metro.BG, max(0.5, width / 3), dash)
         if self.output == "preview":
             self.svg.append('</g>')
@@ -260,8 +260,17 @@ class Project:
         edits = state.get("lines", {})
         names = state.get("stations", {})
         lines = []
-        hidden = set(state.get("hiddenStations",[]))
         labels = {int(s):value for s,value in state.get("stationLabels",{}).items() if type(value) is bool}
+        markers = {}
+        for sid,override in state.get("stationStyles",{}).items():
+            style = override["style"]
+            if style not in ("Solid","Coloured circle","Black circle","Black dot","Square",
+                             "Interchange circle","Interchange box"):
+                raise ValueError("Choose a valid station style.")
+            color = override["colour"]
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                raise ValueError("Choose a valid RGB colour.")
+            markers[int(sid)] = style,color
         paths = {}
         for i, source in enumerate(self.lines):
             edit = edits.get(str(i), {})
@@ -270,16 +279,17 @@ class Project:
             color = edit.get("colour", source.color)
             if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
                 raise ValueError("Choose a valid RGB colour.")
+            hidden = frozenset(edit.get("hiddenStations",()))
             edges,waypoints,ferries = edited_route(source,set(edit.get("shownVia",[])),hidden,self.evidence,i)
             if len({s for leg in edges for s in leg if s not in hidden}) < 2:
                 continue
             if edit.get("routing")=="Geographic":
                 paths.update({(leg,len(lines)):path for leg,path in ferries.items()})
-            lines.append(replace(source, index=i, edges=edges, waypoints=waypoints,
+            lines.append(replace(source, index=i, edges=edges, waypoints=waypoints, hidden_stations=hidden,
                                  name=clean(edit.get("name", source.name)),
                                  color=color, width=max(1, min(24, int(edit.get("width", source.stroke_width)))),
                                  style=edit.get("style", "Dashed" if source.mode=="ship" else "Solid"),
-                                 category=edit.get("category", ""),
+                                 station_style=edit.get("stationStyle", "Auto"),
                                  geographic=edit.get("routing")=="Geographic"))
         if not lines:
             raise ValueError("Show at least one line.")
@@ -308,5 +318,5 @@ class Project:
             canvas_factory=factory, show_labels=options.get("labels", True),
             font_size=max(7,min(32,int(options.get("fontSize",14)))), overlay=overlay,
             show_legend=options.get("legend",True), show_water=options.get("water",True),
-            interactive=output=="preview", router=self.route,
-            hidden_stations=hidden, label_overrides=labels)
+            interactive=output=="preview", router=self.route, label_overrides=labels,
+            marker_overrides=markers, north_right=options.get("northRight",False))

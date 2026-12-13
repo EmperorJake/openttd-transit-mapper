@@ -23,14 +23,22 @@ const decode = bytes => new TextDecoder().decode(bytes);
 const network = JSON.parse(decode(request('import',files,null)));
 assert.equal(network.stations.length,3);
 assert.equal(network.lines.length,1);
-const state = {project:network.project,title:'Test map',lines:{0:{name:'Edited line'}}};
+const state = {project:network.project,title:'Test map',lines:{0:{name:'Edited line',stationStyle:'Square'}},
+  stationStyles:{2:{style:'Solid',colour:'#123456'}}};
 for (const format of ['preview','svg','png']) {
   const bytes = request('render',{...state,format});
   assert.ok(bytes instanceof Uint8Array);
   if (format==='png') assert.deepEqual([...bytes.slice(0,4)],[137,80,78,71]);
-  else assert.match(decode(bytes),/>Edited line<\/text>/);
+  else {
+    assert.match(decode(bytes),/>Edited line<\/text>/);
+    assert.match(decode(bytes),/<rect [^>]*rx="1" fill="#ffffff" stroke="#000000"/);
+    assert.match(decode(bytes),/<circle [^>]*fill="#123456" stroke="#ffffff"/);
+  }
 }
-const trimmed = decode(request('render',{...state,format:'svg',hiddenStations:[1],stationLabels:{2:false}}));
+const trimmed = decode(request('render',{...state,format:'svg',lines:{0:{hiddenStations:[1]}},stationLabels:{2:false}}));
 assert.doesNotMatch(trimmed,/data-station-id="1"|>Stop 2<\/text>/);
 assert.match(trimmed,/data-station-id="2"/);
+const rotated = decode(request('render',{...state,format:'svg',options:{northRight:true}}));
+const [,width,height]=rotated.match(/<svg [^>]*width="(\d+)" height="(\d+)"/);
+assert.ok(Number(width)>Number(height));
 console.log('Packaged mapper imported JSON, edited a line and stations and rendered preview, SVG and PNG.');

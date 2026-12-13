@@ -2,6 +2,13 @@
 // as imports. Hand-placed bends and text give the sample a print layout.
 function exampleNetwork() {
   const stations = [], lines = [];
+  // Place the upright names clear of tracks and end badges in portrait view.
+  const portraitLabels = {
+    1:'r',2:'l',3:'br',4:'r',5:'r',6:'l',7:'tl',8:'r',9:'r',
+    10:'b',11:'t',12:'r',13:'r',14:'b',15:'tl',16:'r',17:'r',
+    18:'r',19:'tr',20:'l',21:'bl',22:'tr',23:'r',24:'r',25:'l',
+    26:'r',27:'r',28:'l',29:'r',30:'tr',31:'b',32:'t',33:'br',34:'l'
+  };
   function line(name, points) {
     const stops = [], shape = [];
     for (const p of points) {
@@ -11,7 +18,7 @@ function exampleNetwork() {
       } else if (p.length === 2) shape.push(p);
       else {
         const [id, name, x, y, label, dx=0, dy=0] = p;
-        stations.push({id, name, x:x+dx, y:y+dy, diagram:[x,y], label});
+        stations.push({id, name, x:x+dx, y:y+dy, diagram:[x,y], label, portraitLabel:portraitLabels[id]});
         stops.push(id);
         shape.push(id);
       }

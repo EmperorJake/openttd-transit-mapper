@@ -2,7 +2,7 @@ const $ = selector => document.querySelector(selector);
 const icon = (name,size=18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name]}</svg>`;
 document.querySelectorAll('[data-icon]').forEach(e=>e.outerHTML=icon(e.dataset.icon));
 const drawing=$('#drawing'), canvas=$('#canvas'), pop=$('#popover'), dialog=$('dialog');
-const initialOptions={labels:true,legend:false,grid:true,dark:false,river:true,badges:true,fontSize:15,overlay:false};
+const initialOptions={labels:true,legend:false,grid:true,dark:false,river:true,badges:true,fontSize:15,overlay:false,northRight:false};
 const undo=[], redo=[];
 let data,geo,tab,line,station,options,hand=false,zoom,centre,toastTimer;
 
@@ -61,7 +61,8 @@ function commitField(object,after) {
 }
 function apply(changes,key) {
   for (const edit of changes) Object.assign(edit.object,edit[key]);
-  render(changes.some(e=>'hidden' in e.after || 'shownVia' in e.after || 'routing' in e.after || 'legend' in e.after || (options.legend && 'name' in e.after)));
+  render(changes.some(e=>'hidden' in e.after || 'hiddenStations' in e.after || 'shownVia' in e.after ||
+    'routing' in e.after || 'northRight' in e.after || 'legend' in e.after || (options.legend && 'name' in e.after)));
 }
 function step(from,to,key) {
   if (!from.length) return;
@@ -121,6 +122,9 @@ $('#filter input').oninput=renderList;
 function badge(l) {
   return `<b class="code" style="background:${l.colour}">${lineCode(l.i)}</b>`;
 }
+function servingLines(s) {
+  return s.lines.filter(i=>!pointHidden(data.lines[i],s));
+}
 function renderList() {
   const isLine=tab==='lines';
   const stops=line.entries;
@@ -142,8 +146,9 @@ function renderList() {
   $('#list').innerHTML=entries.filter(item=>[item.name,...(item.group||[])].join(' ').toLowerCase().includes(search)).map(item=>{
     const selected=item===(isLine?line:station);
     const name=esc(item.name);
-    const prefix=isLine?badge(item):`<b class="dot" style="border-color:${item.lines.length>1?'#263448':line.colour}"></b>`;
-    const details=isLine?visibleStops(item).length+' stops':line.viaKinds[item.id] || item.lines.map(lineCode).join(' · ');
+    const services=isLine?null:servingLines(item);
+    const prefix=isLine?badge(item):`<b class="dot" style="border-color:${services.length>1?'#263448':line.colour}"></b>`;
+    const details=isLine?visibleStops(item).length+' stops':line.viaKinds[item.id] || services.map(lineCode).join(' · ');
     const title=isLine?[...item.group,item.name].map(esc).join(' / '):name;
     const hidden=isLine?item.hidden:pointHidden(line,item);
     const toggle=`<button class="icon visibility" title="${hidden?'Show':'Hide'} ${name}">${icon(hidden?'EyeOff':'Eye',17)}</button>`;
@@ -152,10 +157,12 @@ function renderList() {
   }).join('') || '<p style="padding:10px">No matches</p>';
 }
 function visibilityEdits(s,show) {
-  if (!line.viaKinds[s.id]) return [[s,{hidden:!show}]];
-  const ids=line.shownVia.filter(id=>id!==s.id);
-  if (show) ids.push(s.id);
-  return [[line,{shownVia:ids}],...(show && s.hidden?[[s,{hidden:false}]]:[])];
+  const via=!!line.viaKinds[s.id];
+  const key=via?'shownVia':'hiddenStations';
+  const add=via ? show : !show;
+  if (line[key].includes(s.id)===add) return [];
+  const ids=add ? [...line[key],s.id] : line[key].filter(id=>id!==s.id);
+  return [[line,{[key]:ids}]];
 }
 $('#list').onclick=e=>{
   const row=e.target.closest('.row');
@@ -173,19 +180,33 @@ function strokeSample(style) {
   return `<svg width="28" height="16" viewBox="0 0 28 16" fill="none" stroke="currentColor" stroke-linecap="round">
     ${style==='Double'?'<path d="M2 6H26 M2 10H26" stroke-width="2"/>':`<path d="M2 8H26" stroke-width="3" stroke-dasharray="${pattern}"/>`}</svg>`;
 }
+const stationStyles=['Auto','Solid','Coloured circle','Black circle','Black dot','Square'];
+const stationOverrides=['Default',...stationStyles.slice(1),'Interchange circle','Interchange box'];
+function stationSample(style,colour=line.colour) {
+  return `<svg width="24" height="18" viewBox="-12 -9 24 18" aria-hidden="true">
+    <path d="M-12 0H12" stroke="${colour}" stroke-width="4"/>
+    ${style==='Auto' || style==='Default'
+      ? `<circle cx="-5" r="4.5" stroke="${colour}" stroke-width="2" fill="white"/><circle cx="6" r="3.5" fill="${colour}"/>`
+      : stationSymbol(style,colour,'#ffffff',5.5)}</svg>`;
+}
 function renderEditor() {
   const isLine=tab==='lines', item=isLine?line:station;
   const title=isLine?'Line':'Station';
   const nameField=`<div class="heading"><h3>${title} settings</h3><button class="icon" id="reset" title="Reset ${title.toLowerCase()}">${icon('RotateCcw',16)}</button></div>
     <label for="rename">${title} name</label><input id="rename" maxlength="150" value="${esc(item.name)}">`;
+  const services=isLine?null:servingLines(station);
+  const override=isLine?null:station.styleOverride;
+  const styleName=override?.style || 'Default';
   const stationDetails=()=>`
-    <label class="station-visibility"><input type="checkbox" id="stationVisible" ${pointHidden(line,station)?'':'checked'}>Show ${line.viaKinds[station.id]?.toLowerCase() || 'station'} on map</label>
-    ${!line.viaKinds[station.id] && station.lines.length>1?'<p class="hint">Station visibility applies to all connecting lines.</p>':''}
+    <label class="station-visibility"><input type="checkbox" id="stationVisible" ${pointHidden(line,station)?'':'checked'}>Show ${line.viaKinds[station.id]?.toLowerCase() || 'station'} on this line</label>
+    <label for="stationStyle">Station style</label>
+    <button class="field" id="stationStyle">${stationSample(styleName,data.lines[override?.source]?.colour)}${styleName}${icon('ChevronDown',16)}</button>
+    ${station.lines.length>1?'<p class="hint">The style, name and label apply to all lines at this station.</p>':''}
     <label>Station name on map</label>
     <div class="segments" role="group" aria-label="Station name on map">
     ${['Auto','Show','Hide'].map(mode=>`<button data-label="${mode}" class="${station.nameMode===mode?'active':''}" aria-pressed="${station.nameMode===mode}">${mode}</button>`).join('')}
     </div>
-    ${station.lines.length?'<label>Served by</label>':''}${station.lines.map(i=>`<button data-open="${i}" class="chip">${badge(data.lines[i])}${esc(data.lines[i].name)}</button>`).join('')}
+    ${services.length?'<label>Served by</label>':''}${services.map(i=>`<button data-open="${i}" class="chip">${badge(data.lines[i])}${esc(data.lines[i].name)}</button>`).join('')}
     <button class="link" id="locate" ${pointHidden(line,station)?'disabled':''}>${icon('Focus',16)} Locate on map</button>`;
   const lineDetails=()=>`
     <div class="caption">Line colour<button class="link" id="rgb">Custom RGB</button></div>
@@ -197,16 +218,19 @@ function renderEditor() {
       <label for="style">Line style</label>
       <button class="field" id="style">${strokeSample(line.style)}${line.style}${icon('ChevronDown',16)}</button>
     </div><div>
+      <label for="stationStyle">Station style</label>
+      <button class="field" id="stationStyle" title="${line.stationStyle}">${stationSample(line.stationStyle)}${line.stationStyle==='Coloured circle'?'Circle':line.stationStyle}${icon('ChevronDown',16)}</button>
+    </div></div>
+    <div class="flex thickness">
       <label for="thickness">Thickness</label>
       <div class="field" id="width"><button class="icon" title="Thinner">${icon('Minus',15)}</button>
         <span><input id="thickness" type="number" min="1" max="24" value="${line.width}"> px</span>
         <button class="icon" title="Thicker">${icon('Plus',15)}</button>
       </div>
-    </div></div>
+    </div>
     <label>Routing</label><div class="segments">
       ${['Diagrammatic','Geographic'].map((mode,i)=>`<button data-routing="${mode}" class="${line.routing===mode?'active':''}">${icon(i?'Map':'Route',16)}${mode}</button>`).join('')}
     </div>
-    ${!data.sample && line.mode==='train'?`<label for="category">Railway type</label><select id="category">${['Metro','Suburban','HSR / Railway'].map(c=>`<option ${line.category===c?'selected':''}>${c}</option>`).join('')}</select>`:''}
     ${line.group.length?`<p style="margin-top:14px">${line.group.map(esc).join(' / ')}</p>
       <button id="copyStyle" class="link">Apply style to group…</button>`:''}`;
   $('#editor').innerHTML=nameField+(isLine?lineDetails():stationDetails());
@@ -222,10 +246,15 @@ function renderEditor() {
   };
   $('#reset').onclick=()=>{
     if (isLine) change([line,line.initial]);
-    else change([station,{name:station.original,nameMode:'Auto'}],...visibilityEdits(station,!line.viaKinds[station.id]));
+    else change([station,{name:station.original,nameMode:'Auto',styleOverride:null}],...visibilityEdits(station,!line.viaKinds[station.id]));
   };
   if (!isLine) {
     $('#stationVisible').onchange=e=>change(...visibilityEdits(station,e.target.checked));
+    $('#stationStyle').onclick=()=>menu($('#stationStyle'),stationOverrides.map(style=>
+      [stationSample(style)+style,()=>{
+        const styleOverride=style==='Default' ? null : {style,source:line.i};
+        change([station,{styleOverride}]);
+      },style===styleName]));
     for (const button of document.querySelectorAll('[data-label]')) button.onclick=()=>{
       const nameMode=button.dataset.label;
       change([station,{nameMode}],...(nameMode==='Show' && pointHidden(line,station)?visibilityEdits(station,true):[]));
@@ -244,6 +273,8 @@ function renderEditor() {
   }
   $('#style').onclick=()=>menu($('#style'),['Solid','Dashed','Dotted','Dash-dot','Double'].map(style=>
     [strokeSample(style)+style,()=>change([line,{style}]),line.style===style]));
+  $('#stationStyle').onclick=()=>menu($('#stationStyle'),stationStyles.map(stationStyle=>
+    [stationSample(stationStyle)+stationStyle,()=>change([line,{stationStyle}]),line.stationStyle===stationStyle]));
   $('#rgb').onclick=$('.custom').onclick=customColour;
   const width=n=>({width:Math.max(1,Math.min(24,Math.round(n)))});
   $('#width button').onclick=()=>change([line,width(line.width-1)]);
@@ -256,16 +287,11 @@ function renderEditor() {
     const entries=line.group.map((name,i)=>{
       const members=data.lines.filter(l=>l.mode===line.mode && line.group.slice(0,i+1).every((v,j)=>l.group[j]===v));
       return [esc(name)+' ('+members.length+')',()=>{
-        const {colour,style,width,category}=line;
-        change(...members.map(l=>[l,{colour,style,width,category}]));
+        const {colour,style,width,stationStyle}=line;
+        change(...members.map(l=>[l,{colour,style,width,stationStyle}]));
       }];
     });
     menu($('#copyStyle'),entries);
-  };
-  if ($('#category')) $('#category').onchange=e=>{
-    const category=e.target.value;
-    const colour={'Suburban':'#e60000','HSR / Railway':'#1f78b4',Metro:line.initial.colour}[category];
-    change([line,{category,colour,width:category==='Metro'?8:5,style:'Solid'}]);
   };
 }
 $('#editor').addEventListener('click',e=>{
@@ -280,22 +306,23 @@ $('#editor').addEventListener('click',e=>{
 // The server holds immutable station/track data. Send only the editable
 // attributes so every preview and download has the same inputs.
 function mapState() {
-  const {labels,legend,water,fontSize,overlay,exportWidth,exportHeight}=options;
+  const {labels,legend,water,fontSize,overlay,northRight,exportWidth,exportHeight}=options;
   return {
     project:data.project, title:data.name,
-    lines:Object.fromEntries(data.lines.map(({i,name,colour,width,style,category,routing,hidden,shownVia})=>
-      [i,{name,colour,width,style,category,routing,hidden,shownVia}])),
+    lines:Object.fromEntries(data.lines.map(({i,name,colour,width,style,stationStyle,routing,hidden,shownVia,hiddenStations})=>
+      [i,{name,colour,width,style,stationStyle,routing,hidden,shownVia,hiddenStations}])),
     stations:Object.fromEntries(data.stations.filter(s=>s.name!==s.original).map(s=>[s.id,s.name])),
-    hiddenStations:data.stations.filter(s=>s.hidden).map(s=>s.id),
+    stationStyles:Object.fromEntries(data.stations.filter(s=>s.styleOverride).map(s=>
+      [s.id,{style:s.styleOverride.style,colour:data.lines[s.styleOverride.source].colour}])),
     stationLabels:Object.fromEntries(data.stations.filter(s=>s.nameMode!=='Auto').map(s=>[s.id,s.nameMode==='Show'])),
-    options:{labels,legend,water,fontSize,overlay,exportWidth,exportHeight}
+    options:{labels,legend,water,fontSize,overlay,northRight,exportWidth,exportHeight}
   };
 }
 
 let mapRequest=null;
 function highlightStation() {
   drawing.querySelector('.selection')?.remove();
-  if (tab!=='stations' || !station) return;
+  if (tab!=='stations' || !station || pointHidden(line,station)) return;
   const p=geo.positions.get(station.id);
   if (!p) return;
   const ring=document.createElementNS('http://www.w3.org/2000/svg','circle');
@@ -395,7 +422,7 @@ function draw(fit) {
     return drawProject(fit);
   }
   geo=geometry(data,options);
-  drawing.innerHTML=mapContents(data,geo,options,tab==='stations'?station:null);
+  drawing.innerHTML=mapContents(data,geo,options,tab==='stations' && !pointHidden(line,station)?station:null);
   updateSummary();
   if (fit) fitMap();
 }
@@ -411,7 +438,15 @@ function fitMap() {
   view();
 }
 function view() {
-  const w=geo.box.w/zoom,h=geo.box.h/zoom;
+  const w=geo.box.w/zoom;
+  let h=geo.box.h/zoom;
+  // Leave room for the floating controls when a wide map's title and
+  // legend would otherwise sit behind them at fit zoom.
+  const height=drawing.clientHeight;
+  if (data.project && height*w/h > drawing.clientWidth-2*$('.zoom').offsetWidth) {
+    const inset=Math.min(height*.2,$('#display').offsetTop+$('#display').offsetHeight+6);
+    if (height) h*=height/(height-2*inset);
+  }
   drawing.setAttribute('viewBox',[centre[0]-w/2,centre[1]-h/2,w,h].join(' '));
   $('#percent').textContent=Math.round(100*zoom)+'%';
 }
@@ -461,8 +496,8 @@ drawing.onpointerup=drawing.onpointercancel=e=>{
   drag=null;
 };
 $('#empty button').onclick=()=>{
-  const items=data.lines.some(l=>visibleStops(l).length>=2) ? data.lines : [...data.lines,...data.stations];
-  change(...items.map(item=>[item,{hidden:false}]));
+  const restoreStops=!data.lines.some(l=>visibleStops(l).length>=2);
+  change(...data.lines.map(l=>[l,restoreStops?{hidden:false,hiddenStations:[]}:{hidden:false}]));
 };
 
 function popup(anchor,html) {
@@ -480,7 +515,10 @@ function menu(anchor,actions) {
   });
 }
 document.addEventListener('pointerdown',e=>{if (!pop.contains(e.target)) pop.hidden=true;});
-window.addEventListener('resize',()=>pop.hidden=true);
+window.addEventListener('resize',()=>{
+  pop.hidden=true;
+  if (geo) view();
+});
 $('aside').onscroll=()=>pop.hidden=true;
 
 $('#display').onclick=()=>{
@@ -488,8 +526,11 @@ $('#display').onclick=()=>{
   if (data.sample) fields.river='River';
   if (data.water) fields.water='Coastline and water';
   if (data.lines.some(l=>['road','tram'].includes(l.mode))) fields.overlay='Thin tram overlay';
-  const ferries=data.project && data.lines.filter(l=>l.mode==='ship');
+  const ferries=data.project ? data.lines.filter(l=>l.mode==='ship') : [];
   popup($('#display'),`<div class="checks"><h3>Map options</h3>
+    <label>North<select id="north">
+      <option value="left">↖ Top left</option><option value="right">↗ Top right</option>
+    </select></label>
     ${Object.entries(fields).map(([key,text])=>`<label><input type="checkbox" data-key="${key}" ${options[key]?'checked':''}>${text}</label>`).join('')}
     ${ferries.length?`<hr><label>Ferry routes<select id="ferryMode">
       <option value="" disabled>Mixed</option><option>Diagrammatic</option><option>Geographic</option>
@@ -497,6 +538,8 @@ $('#display').onclick=()=>{
     <hr><label>Label size <input type="number" min="7" max="32" value="${options.fontSize}" style="width:78px"></label>
     ${data.warnings?.length?'<hr><button class="link" id="report">Download import report</button>':''}
     </div>`);
+  $('#north').value=options.northRight?'right':'left';
+  $('#north').onchange=e=>change([options,{northRight:e.target.value==='right'}]);
   if (ferries.length) {
     const select=$('#ferryMode');
     select.value=ferries.every(l=>l.routing===ferries[0].routing)?ferries[0].routing:'';

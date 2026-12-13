@@ -7,16 +7,20 @@ Choose **Import files** and select one or more JGRPP order JSON exports from the
 ## Features
 
 - Switch individual lines between diagrammatic and geographic routing.
+- Choose **Map options → North → Top right** to rotate the map 90° clockwise. Labels and the legend stay upright. **Top left** is the default.
 - Rename lines and stations. Choose preset colours or enter RGB values, then adjust line style and thickness.
+- Choose a marker style for each line and override it at individual stops or interchanges.
 - Filter services by type or group and apply styles to a whole group.
 - Automatically arrange parallel lines, interchanges, station labels and a grouped legend.
 - Export the full map as a PNG image or editable SVG.
 
-## Station visibility
+## Station settings
 
-Select a line and open **Stations**. Use the eye button to hide a station across connecting lines. Hiding a terminus shortens the line to the next visible stop. Lines with fewer than two visible stops disappear.
+Select a line and open **Stations**. The eye button hides a stop only on that line. Other lines still serve the station. Hiding a terminus shortens the selected line to its next visible stop. Lines with fewer than two visible stops disappear.
 
-Choose **Auto**, **Show** or **Hide** for individual names, including tram stops. Via orders, waypoints and buoys start hidden and can be revealed per line.
+Choose **Station style** to change just that marker, including its interchange symbol. **Default** restores the line style or automatic interchange. Coloured markers follow the line selected when you set the override.
+
+Names, labels and marker styles are shared across lines. Choose **Auto**, **Show** or **Hide** for each label, including tram stops. Via orders, waypoints and buoys start hidden and can be revealed per line.
 
 ## Current limitations
 

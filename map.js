@@ -74,7 +74,7 @@ function snapStations(data) {
 }
 
 function pointHidden(l,s) {
-  return s.hidden || (!!l.viaKinds[s.id] && !l.shownVia.includes(s.id));
+  return l.viaKinds[s.id] ? !l.shownVia.includes(s.id) : l.hiddenStations.includes(s.id);
 }
 
 function visibleStops(l) {
@@ -88,18 +88,19 @@ function activeLines(data) {
 function initialise(data) {
   const {lines,stations} = data;
   data.byId = new Map(stations.map((s,i) => [s.id, Object.assign(s,{i, lines:[], original:s.name,
-    nameMode:'Auto',hidden:false})]));
+    nameMode:'Auto',styleOverride:null})]));
   lines.forEach((l,i) => {
     l.entries = [...new Set(l.stops)].map(id=>data.byId.get(id));
     l.viaKinds ??= {};
     l.shownVia = [];
+    l.hiddenStations = [];
     const ids = new Set(l.calls || l.stops);
     for (const s of l.entries) {
       if (ids.has(s.id)) s.lines.push(i);
       else l.viaKinds[s.id] ??= 'Via';
     }
     const initial = {name:l.name, colour:l.colour || palette[i%palette.length],
-      width:l.width || (l.mode==='tram'?4:8), style:l.style || 'Solid', routing:'Diagrammatic', category:'Metro'};
+      width:l.width || (l.mode==='tram'?4:8), style:l.style || 'Solid', routing:'Diagrammatic', stationStyle:'Auto'};
     Object.assign(l,initial,{i,initial,hidden:false});
   });
   if (data.project) return data;
@@ -136,8 +137,8 @@ function initialise(data) {
 }
 
 // Round corners without rounding station coordinates off their routes.
-function pathD(points, radius=0, anchors=new Set()) {
-  const fmt = p => p.map(v=>Math.round(v*100)/100).join(' ');
+function pathD(points, radius=0, anchors=new Set(), project=p=>p) {
+  const fmt = p => project(p).map(v=>Math.round(v*100)/100).join(' ');
   const p=points.filter((q,i)=>!i || !same(q,points[i-1]));
   if (!p.length) return '';
   if (!radius) return 'M'+p.map(fmt).join(' L');
@@ -176,6 +177,7 @@ function diagramPath(points) {
 
 function geometry(data, options) {
   const lines=activeLines(data);
+  const project=options.northRight ? ([x,y])=>[720-y,x] : p=>p;
   const geographic=new Set(lines.filter(l=>l.routing==='Geographic').flatMap(l=>l.stops));
   const positions=new Map();
   for (const s of data.stations) {
@@ -210,13 +212,14 @@ function geometry(data, options) {
       pathsForLine=[diagramPath(points)];
       radius=5;
     }
-    paths.set(l,pathsForLine.map(p=>pathD(p,radius,anchors)).join(' '));
-    for (const path of pathsForLine) for (const p of path) drawn.push(p);
+    paths.set(l,pathsForLine.map(p=>pathD(p,radius,anchors,project)).join(' '));
+    for (const path of pathsForLine) for (const p of path) drawn.push(project(p));
   }
+  if (options.northRight) for (const [id,p] of positions) positions.set(id,project(p));
   const hasTrain=lines.some(l=>l.mode==='train');
   const stops=data.stations.filter(s=>services.has(s) && (s.nameMode==='Show' ||
     !options.overlay || !hasTrain || services.get(s).some(l=>l.mode!=='tram')));
-  let box={x:0,y:0,w:1040,h:720};
+  let box=options.northRight?{x:0,y:0,w:720,h:1040}:{x:0,y:0,w:1040,h:720};
   if (!data.sample && drawn.length) {
     box=bounds(drawn);
     box.x-=120; box.y-=80; box.w+=240; box.h+=160;
@@ -232,19 +235,37 @@ function geometry(data, options) {
       box.w+=width;
     }
   }
-  return {lines,positions,paths,stops,box,mapBox,legend,hasTrain,services,routes};
+  return {lines,positions,paths,stops,box,mapBox,legend,hasTrain,services,routes,northRight:options.northRight};
 }
 
 function lineSVG(line,d,background,width=line.width) {
   const dash = {Dashed:[2.4*width,1.8*width], Dotted:[.01,2*width],
     'Dash-dot':[2.5*width,1.7*width,.01,1.7*width]}[line.style];
   const pattern = dash ? 'stroke-dasharray="'+dash.join(' ')+'"' : '';
-  const hollow = line.style==='Double' || line.category==='HSR / Railway';
+  const hollow = line.style==='Double';
   return `<g data-line="${line.i}" fill="none" stroke-linejoin="round" stroke-linecap="round">
     <title>${esc(line.name)}</title>
     <path d="${d}" stroke="transparent" stroke-width="${width+10}"/>
     <path d="${d}" stroke="${line.colour}" stroke-width="${width}" ${pattern}/>
     ${hollow?`<path d="${d}" stroke="${background}" stroke-width="${width*.32}" ${pattern}/>`:''}</g>`;
+}
+
+function stationSymbol(style,colour,bg,r) {
+  const black='#000000', white='#ffffff';
+  if (style==='Interchange circle' || style==='Interchange box') {
+    const shape=style==='Interchange box'
+      ? `<rect x="-${r*1.3}" y="-${r}" width="${r*2.6}" height="${r*2}" rx="${r*.5}"/>`
+      : `<circle r="${r}"/>`;
+    return `<g fill="${white}" stroke="${black}" stroke-width="2">${shape}</g><circle r="${r*.3}" fill="${black}"/>`;
+  }
+  if (style==='Square') {
+    return `<rect x="-${r}" y="-${r}" width="${r*2}" height="${r*2}" rx="1" fill="${white}" stroke="${black}" stroke-width="2"/>`;
+  }
+  const solid=style==='Solid' || style==='Black dot';
+  const ink=style==='Black circle' || style==='Black dot' ? black : colour;
+  const fill=solid ? ink : style==='Black circle' ? white : bg;
+  const width=style==='Auto'?3:solid?1.2:2.1;
+  return `<circle r="${r}" fill="${fill}" stroke="${solid?white:ink}" stroke-width="${width}"/>`;
 }
 
 const labelOffsets = {
@@ -259,27 +280,29 @@ function stationSVG(data,geo,options,fg,bg,selected) {
   });
   let labels='', markers='';
   const size=options.fontSize;
-  const ordered=stops.slice().sort((a,b)=>(b===selected)-(a===selected)||b.lines.length-a.lines.length);
+  const ordered=stops.slice().sort((a,b)=>(b===selected)-(a===selected)||geo.services.get(b).length-geo.services.get(a).length);
   for (const s of ordered) {
     const [x,y]=positions.get(s.id);
     const lines=geo.services.get(s);
     const l=lines[0], transfer=lines.length>1;
     const r=transfer?10:Math.max(5.5,l.width/2+2);
-    const colour = transfer?fg:l.colour;
-    const shape = l.category==='Metro' || transfer ?
-      `<circle r="${r}"/>` : `<rect x="-${r}" y="-${r}" width="${r*2}" height="${r*2}" rx="1"/>`;
+    const override=s.styleOverride;
+    const shape = override ? stationSymbol(override.style,data.lines[override.source].colour,bg,r)
+      : transfer ? `<circle r="${r}" fill="${bg}" stroke="${fg}" stroke-width="3.5"/>`
+      : stationSymbol(l.stationStyle,l.colour,bg,r);
     markers+=`<g data-station="${s.i}" transform="translate(${x} ${y})"><title>${esc(s.name)}</title>
       <circle r="14" fill="transparent"/>${s===selected?'<circle class="selection" r="15" stroke="#3169f9" stroke-width="2" fill="none"/>':''}
-      <g fill="${bg}" stroke="${colour}" stroke-width="${transfer?3.5:3}">${shape}</g></g>`;
+      ${shape}</g>`;
     const route=geo.routes.get(l);
     const minor=!transfer && l.mode==='tram' && route[0]!==s.id && route.at(-1)!==s.id;
     if (s.nameMode==='Hide' || (s.nameMode!=='Show' && (!options.labels || minor))) continue;
     const tw=size*.57*s.name.length+5;
-    const choices = s.label && s.name===s.original ? [s.label] : ['tr','br','tl','bl','t','b','r','l'];
+    const preferred=geo.northRight?s.portraitLabel:s.label;
+    const choices = preferred && s.name===s.original ? [preferred] : ['tr','br','tl','bl','t','b','r','l'];
     for (const side of choices) {
       let [dx,dy,align]=labelOffsets[side];
-      if (data.sample && s.id===5) [dx,dy,align]=[15,22,'start'];
-      if (data.sample && s.id===7) [dx,dy,align]=[18,13,'start'];
+      if (data.sample && !geo.northRight && s.id===5) [dx,dy,align]=[15,22,'start'];
+      if (data.sample && !geo.northRight && s.id===7) [dx,dy,align]=[18,13,'start'];
       const tx=x+dx,ty=y+dy;
       const left=tx-(align==='start'?0:align==='middle'?tw/2:tw);
       const top=ty-size*.62;
@@ -309,8 +332,8 @@ function routeBadges(data,geo,bg) {
       const [a,b]=geo.positions.get(stops.at(end===0?1:-2));
       const angle=Math.atan2(y-b,x-a);
       let dx=Math.cos(angle)*33, dy=Math.sin(angle)*33;
-      if (data.sample && l.i===3 && end===-1) [dx,dy]=[0,-32];
-      if (data.sample && l.i===2 && end===0) [dx,dy]=[-23,23];
+      if (data.sample && l.i===3 && end===-1) [dx,dy]=geo.northRight?[32,0]:[0,-32];
+      if (data.sample && l.i===2 && end===0) [dx,dy]=geo.northRight?[-23,-23]:[-23,23];
       const code=lineCode(l.i),w=Math.max(26,code.length*10+10);
       badges+=`<g data-line="${l.i}" transform="translate(${x+dx} ${y+dy})"><title>${esc(l.name)}</title>
         <rect x="-${w/2}" y="-13" width="${w}" height="26" rx="7" fill="${l.colour}" stroke="${bg}" stroke-width="2"/>
@@ -324,7 +347,7 @@ function mapContents(data,geo,options,selected) {
   const bg=options.dark?'#111722':'#ffffff',fg=options.dark?'#f5f7fe':'#202a39';
   let svg='';
   if (data.sample && options.river) {
-    svg+=`<path fill="none" stroke="${options.dark?'#1c354f':'#d6ebfc'}" stroke-width="43"
+    svg+=`<path ${geo.northRight?'transform="translate(720 0) rotate(90)"':''} fill="none" stroke="${options.dark?'#1c354f':'#d6ebfc'}" stroke-width="43"
       d="M-400 415 H60 C152 415 207 366 264 386 S386 522 532 505 S693 332 852 340 S998 205 1140 205 H1600"/>`;
   }
   for (const l of geo.lines) {

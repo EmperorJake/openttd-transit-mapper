@@ -81,11 +81,12 @@ class Line:
     width: int = 0
     style: str = ""
     geographic: bool = False
-    category: str = ""
+    station_style: str = "Auto"
     index: int = -1
     # Optional pass-through points, in canonical edge order. Keep them out of
     # the stopping graph and save validation until explicitly shown.
     vias: dict = field(default_factory=dict)
+    hidden_stations: frozenset = frozenset()
 
     @property
     def stroke_width(self):
@@ -1005,17 +1006,28 @@ class Canvas:
             self.draw.ellipse((x_px-inner,y_px-inner,x_px+inner,y_px+inner),fill=color)
         self.svg.append(f'<circle cx="{x}" cy="{y}" r="{radius}" fill="{color}" stroke="{outline}" stroke-width="{width}"/>')
 
-    def interchange_box(self, x, y, half_width, half_height):
-        outline = 2.4
-        radius = 5
+    def marker_box(self, x, y, half_width, half_height, *, radius=5, fill=BG, stroke=INK, outline=2.4):
         left,top = x-half_width,y-half_height
         right,bottom = x+half_width,y+half_height
         inset = outline/2
         if self.draw:
             bounds = ((left-inset)*SCALE,(top-inset)*SCALE,(right+inset)*SCALE,(bottom+inset)*SCALE)
-            self.draw.rounded_rectangle(bounds,radius=(radius+inset)*SCALE,fill=BG,outline=INK,width=round(outline*SCALE))
+            self.draw.rounded_rectangle(bounds,radius=(radius+inset)*SCALE,fill=fill,outline=stroke,width=round(outline*SCALE))
         self.svg.append(f'<rect x="{left}" y="{top}" width="{2*half_width}" height="{2*half_height}" '
-                        f'rx="{radius}" fill="{BG}" stroke="{INK}" stroke-width="{outline}"/>')
+                        f'rx="{radius}" fill="{fill}" stroke="{stroke}" stroke-width="{outline}"/>')
+
+    def station_marker(self, x, y, radius, style, color, minor):
+        black,white = "#000000","#ffffff"
+        if style == "Square":
+            self.marker_box(x,y,radius,radius,radius=1,fill=white,stroke=black,outline=2)
+        elif style in ("Solid","Black dot"):
+            self.dot(x,y,radius,color if style=="Solid" else black,white,1.2)
+        elif style == "Black circle":
+            self.dot(x,y,radius,white,black,2.1)
+        elif style == "Auto" and minor:
+            self.dot(x,y,radius,color,color,0)
+        else:
+            self.dot(x,y,radius,BG,color,2.1)
 
     def water(self, contours):
         if not contours:
@@ -1240,16 +1252,29 @@ def render_map(stations, lines, title, base, evidence=None, *, schematic_ferries
 def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic_ferries=False,
                       canvas_factory=Canvas, show_legend=True, show_labels=True, font_size=14,
                       overlay=False, show_water=True, interactive=False, router=route_network,
-                      hidden_stations=(), label_overrides=None):
-    links, memberships = network_links(lines)
+                      label_overrides=None, marker_overrides=None, north_right=False):
+    links, routes = network_links(lines)
+    # A hidden intermediate stop still guides its line through the corridor.
+    # Only lines that call here contribute to the marker, label and legend.
+    memberships = {sid:{i for i in owners if sid not in lines[i].hidden_stations}
+                   for sid,owners in routes.items()}
+    # Choose the symbol independently of the services used for routing and labels.
+    marker_overrides = marker_overrides or {}
+    symbols = {}
+    for sid,owners in memberships.items():
+        if not owners:
+            continue
+        line = lines[min(owners)]
+        default = ("Interchange",INK) if len(owners)>1 else (line.station_style,line.color)
+        symbols[sid] = marker_overrides.get(sid,default)
     # Keep termini and interchanges named. The ordinary stops along a local
     # road service use filled dots so they take up less room on the map.
     local_calls = Counter((owner,sid) for owner,line in enumerate(lines) if drawing_mode(line.mode)=="road"
                           for link in line.edges for sid in link)
     minor_stops = {sid for sid,owners in memberships.items() if len(owners)==1
                    and local_calls[min(owners),sid]==2}
-    geography = grid_stations(stations, memberships)
-    corridors = infer_corridors(links,memberships,geography,lines,evidence,schematic_ferries=schematic_ferries)
+    geography = grid_stations(stations, routes)
+    corridors = infer_corridors(links,routes,geography,lines,evidence,schematic_ferries=schematic_ferries)
     fixed = {s for i,line in enumerate(lines) if line.geographic for link in line.edges for s in link}
     positions = align_stations(geography,corridors,fixed)
     # Physical routes replace only their own lanes. All services still
@@ -1269,9 +1294,9 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
     def grid_tiles(tile):
         return (tile[0]-tile_origin[0])*sx,(tile[1]-tile_origin[1])*sy
 
-    approaches = evidence.approaches(corridors,memberships,lines,grid_tiles) if evidence is not None else None
+    approaches = evidence.approaches(corridors,routes,lines,grid_tiles) if evidence is not None else None
     paths = router(positions,corridors,geography,approaches)
-    for sid, owners in memberships.items():
+    for sid, owners in routes.items():
         # Traced ferries use the CLI's dock anchors and water displacement.
         if owners <= physical and not any(lines[i].mode=="ship" and evidence for i in owners):
             station = stations[sid]
@@ -1289,7 +1314,10 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
     all_points.extend(grid_tiles(tile) for path in trails.values() for tile in path)
     minx,miny = min(x for x,y in all_points), min(y for x,y in all_points)
     dx = ceil((max(x for x,y in all_points)-minx)*step)
-    dy = ceil((max(y for x,y in all_points)-miny)*step)
+    maxy = max(y for x,y in all_points)
+    dy = ceil((maxy-miny)*step)
+    if north_right:
+        dx,dy = dy,dx
     width = max(900, dx+300)
     height = max(630, dy+285)
 
@@ -1305,7 +1333,7 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
     column_count = min((width-110)//min_column_width,desired_columns)
     column_width = (width-110)//column_count
     legend = list(legend_bands(groups,column_count))
-    has_interchanges = any(len(members)>1 for s,members in memberships.items() if s not in hidden_stations)
+    has_interchanges = any(style.startswith("Interchange") for style,_ in symbols.values())
     modes = {drawing_mode(line.mode) for line in lines}
     mode_keys = [(mode,label) for mode,label in MODE_KEYS if mode in modes]
     legend_height = (59 if has_interchanges or mode_keys else 28)+sum(map(legend_band_height,legend))
@@ -1319,6 +1347,9 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
     map_top = top+(legend_y-top-dy)//2
 
     def project(point):
+        # Turn the finished routes clockwise before placing symbols and text.
+        if north_right:
+            return map_left+(maxy-point[1])*step, map_top+(point[0]-minx)*step
         return map_left+(point[0]-minx)*step, map_top+(point[1]-miny)*step
 
     paths = {e:[project(p) for p in path] for e,path in paths.items()}
@@ -1335,8 +1366,10 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
         anchors = water_anchors(evidence,stations,{sid:project(p) for sid,p in positions.items()},
                                 corridors,paths,lines,world_pixel)
         if show_water:
-            contours = water_contours(evidence.water,(0,101,width,legend_y-14),world_pixel((0,0)),
-                                      (sx*step,sy*step),anchors)
+            # The contour sampler indexes the mask by screen X then Y.
+            # After rotation, screen X runs backwards along the old Y axis.
+            water,scale = (evidence.water.T,(-sy*step,sx*step)) if north_right else (evidence.water,(sx*step,sy*step))
+            contours = water_contours(water,(0,101,width,legend_y-14),world_pixel((0,0)),scale,anchors)
             canvas.water(contours)
     shared = defaultdict(list)
     for (link,owner),trail in trails.items():
@@ -1361,30 +1394,43 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
     marker_extents = {}
     box_stations = set()
     for sid,services in memberships.items():
+        if not services:
+            continue
         stops = [point for owner in services for point in lane_points[sid][owner]]
         min_x,max_x = min(x for x,_ in stops),max(x for x,_ in stops)
         min_y,max_y = min(y for _,y in stops),max(y for _,y in stops)
         pixels[sid] = round((min_x+max_x)/2,2),round((min_y+max_y)/2,2)
-        radius = 3.2 if sid in minor_stops else 4.5 if len(services)==1 else 7
-        w = h = radius
-        if len(services)>=3 or (len(services)>1 and max(max_x-min_x,max_y-min_y)>=4):
+        style,_ = symbols[sid]
+        span_x,span_y = (max_x-min_x)/2,(max_y-min_y)/2
+        if style=="Interchange box" or (style=="Interchange" and
+                (len(services)>=3 or max(span_x,span_y)>=2)):
             half_side = 6+len(services)
-            w = round(max(half_side,(max_x-min_x)/2+5),2)
-            h = round(max(half_side,(max_y-min_y)/2+5),2)
+            w = round(max(half_side,span_x+5),2)
+            h = round(max(half_side,span_y+5),2)
             box_stations.add(sid)
+        elif style=="Interchange":
+            w = h = 7
+        elif style=="Auto":
+            w = h = 3.2 if sid in minor_stops else 4.5
+        else:
+            # Keep a custom symbol large enough to span parallel lanes.
+            radius = max(lines[i].stroke_width for i in services)/2+2
+            if len(services)>1 or style=="Interchange circle":
+                span = max(span_x,span_y) if style=="Square" else hypot(span_x,span_y)
+                radius = max(7,span+max(radius,5))
+            w = h = round(max(5.5,radius),2)
         marker_extents[sid] = w,h
     markers = {}
     for sid,(x,y) in pixels.items():
         w,h = marker_extents[sid]
         markers[sid] = padded((x-w,y-h,x+w,y+h),3)
     label_overrides = label_overrides or {}
-    hidden = set(hidden_stations)
-    hidden.update(sid for sid,owners in memberships.items() if overlay and not label_overrides.get(sid)
-                  and all(drawing_mode(lines[i].mode)=="road" for i in owners))
+    hidden = {sid for sid,owners in memberships.items() if overlay and not label_overrides.get(sid)
+              and all(drawing_mode(lines[i].mode)=="road" for i in owners)}
     for sid in hidden:
         markers.pop(sid,None)
-    named = {sid:station for sid,station in stations.items()
-             if label_overrides.get(sid,show_labels and sid not in minor_stops) and sid not in hidden}
+    named = {sid:stations[sid] for sid in markers
+             if label_overrides.get(sid,show_labels and sid not in minor_stops)}
     labels = place_labels(canvas,named,pixels,markers,strokes,(32,101,width-32,legend_y-20),memberships,font_size)
     for sid,(x,y) in pixels.items():
         if sid not in labels:
@@ -1395,19 +1441,16 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
     for sid,(x,y) in pixels.items():
         if sid in hidden:
             continue
-        connections = memberships[sid]
-        outer = INK if len(connections)>1 else lines[min(connections)].color
+        style,color = symbols[sid]
         canvas.svg.append(f'<g data-station-id="{sid}"><title>{escape(stations[sid].name or f"Station {sid}")}</title>')
-        if len(connections)==1 and lines[min(connections)].category in ("Suburban","HSR / Railway"):
-            canvas.interchange_box(x,y,*marker_extents[sid])
-        elif sid in box_stations:
-            canvas.interchange_box(x,y,*marker_extents[sid])
-        elif sid in minor_stops:
-            canvas.dot(x,y,marker_extents[sid][0],outer,outer,0)
+        if style.startswith("Interchange"):
+            if sid in box_stations:
+                canvas.marker_box(x,y,*marker_extents[sid])
+            else:
+                canvas.dot(x,y,marker_extents[sid][0],BG,INK,2.4)
+            canvas.dot(x,y,2.0,INK,INK,0.8)
         else:
-            canvas.dot(x,y,marker_extents[sid][0],BG,outer,2.4 if len(connections)>1 else 2.1)
-        if len(connections)>1:
-            canvas.dot(x,y,2.0,outer,outer,0.8)
+            canvas.station_marker(x,y,marker_extents[sid][0],style,color,sid in minor_stops)
         canvas.svg.append("</g>")
     for sid,(x,y,gap,box,words,size,strong) in labels.items():
         if interactive:
@@ -1436,7 +1479,7 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
         canvas.dot(x+7,y-2,1.5,INK,INK,0.8)
         label_x = x+23
         if box_stations:
-            canvas.interchange_box(x+29,y-2,8,6)
+            canvas.marker_box(x+29,y-2,8,6)
             canvas.dot(x+29,y-2,1.5,INK,INK,0.8)
             label_x = x+46
         canvas.text(label_x,y-8,"Interchange",13,SECONDARY)
@@ -1451,6 +1494,8 @@ def main():
     parser.add_argument("--save",type=Path,help="optional matching JGRPP save for track and water detail")
     parser.add_argument("--schematic-ferries",action="store_true",
                         help="keep schematic ferry routes and extend the water beneath them")
+    parser.add_argument("--north-top-right",action="store_true",
+                        help="rotate routes clockwise by 90 degrees with north at the top right")
     args = parser.parse_args()
     try:
         files = find_exports(args.inputs)
@@ -1476,12 +1521,14 @@ def main():
             except (ImportError,OSError,ValueError,EOFError,KeyError,lzma.LZMAError,zlib.error) as exc:
                 print(f"Save enhancement skipped. {exc}",file=sys.stderr)
         try:
-            png,svg = render_map(stations,lines,title,base,evidence,schematic_ferries=args.schematic_ferries)
+            png,svg = render_map(stations,lines,title,base,evidence,schematic_ferries=args.schematic_ferries,
+                                 north_right=args.north_top_right)
         except ValueError as exc:
             if evidence is None:
                 raise
             print(f"Save-assisted layout skipped. {exc}",file=sys.stderr)
-            png,svg = render_map(stations,lines,title,base,schematic_ferries=args.schematic_ferries)
+            png,svg = render_map(stations,lines,title,base,schematic_ferries=args.schematic_ferries,
+                                 north_right=args.north_top_right)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"metro map: {exc}\n")
     line_count = "1 line" if len(lines) == 1 else f"{len(lines)} lines"
