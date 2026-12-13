@@ -1,0 +1,91 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const {parseNetwork, initialise, geometry, mapContents, exampleNetwork, diagramPath} =
+  vm.runInThisContext(['network','sample','map'].map(name=>
+    fs.readFileSync(__dirname+'/../'+name+'.js','utf8')).join('\n')+
+    '\n;({parseNetwork, initialise, geometry, mapContents, exampleNetwork, diagramPath})');
+
+const stop = id => ({
+  type:'go-to-station', 'destination-id':id, 'destination-name':'Station '+id,
+  'destination-location':{X:10+id*5,Y:25+id}
+});
+const list = (...orders) => ({'order-data':{'vehicle-type':'train',orders}});
+const input = orders => ({name:'one.json',data:list(...orders)});
+const network = (...ids) => parseNetwork([input(ids.map(stop))]);
+
+test('group trees and ungrouped exports share station IDs across files',()=>{
+  const file = {name:'one.json', data:{groups:[{'group-name':'Regional',children:[
+    {'group-name':'North',orderlists:[list(...[0,1,2,1].map(stop))]}]}],
+    ungrouped:[list(stop(3),stop(0))]}};
+  const data=initialise(parseNetwork([file,input([stop(0),stop(4)])]));
+  assert.equal(data.lines.length,3);
+  assert.deepEqual(data.byId.get(0).lines,[0,1,2]);
+  assert.deepEqual(data.lines[1].stops,[0,1,2]);
+  assert.deepEqual(data.lines[1].group,['Regional']);
+  assert.equal(data.lines[1].name,'North');
+  assert.equal(data.byId.get(1).x,26);
+  assert.equal(data.byId.get(1).y,15);
+});
+
+test('out-and-back orders collapse even if rotated, explicit loops stay closed',()=>{
+  assert.deepEqual(network(5,7,5,3).lines[0].stops,[7,5,3]);
+  assert.deepEqual(network(3,5,7,5,3).lines[0].stops,[3,5,7]);
+  assert.deepEqual(network(1,2,3,1).lines[0].stops,[1,2,3,1]);
+});
+
+test('nonstop orders guide only the passing service and do not create transfers',()=>{
+  const data=initialise(parseNetwork([input([stop(0),{...stop(1),'stopping-pattern':'go-nonstop-via'},
+    {...stop(2),type:'go-to-waypoint'},{type:'conditional'},{type:'go-to-depot'},stop(3)]),
+    input([stop(1),stop(3)])]));
+  assert.deepEqual(data.lines[0].stops,[0,1,2,3]);
+  assert.deepEqual(data.lines[0].calls,[0,3]);
+  assert.deepEqual(data.byId.get(1).lines,[1]);
+  assert.equal(geometry(data,{}).stops.length,3);
+});
+
+test('invalid inputs fail without a partial map',()=>{
+  assert.throws(()=>network(1,1),/two distinct/);
+  assert.throws(()=>parseNetwork([input([stop(0),{type:'go-to-station'}])]),/coordinates/);
+  assert.throws(()=>parseNetwork([input([stop(1),stop(2)]),input([stop(2),{...stop(3),'destination-id':1}])]),/Conflicting/);
+});
+
+test('mixed geographic and diagrammatic lines share one station and track paths',()=>{
+  const data=initialise(parseNetwork([input([stop(1),stop(2)]),input([stop(2),stop(3)])]));
+  const [a,b]=data.lines;
+  a.routing='Geographic';
+  a.track=[[[70,88]]];
+  const geo=geometry(data,{});
+  assert.match(geo.paths.get(a),/L70 88/);
+  assert.equal(geo.positions.get(2),data.byId.get(2).geo);
+  assert.equal(geo.positions.get(3),data.byId.get(3).diagram);
+  assert.equal(geo.stops.length,3);
+  b.hidden=true;
+  assert.equal(geometry(data,{}).stops.length,2);
+});
+
+test('grid paths visit all anchors with octilinear segments',()=>{
+  const points=[[0,0],[25,130],[70,160],[400,250]];
+  const path=diagramPath(points);
+  for(const p of points) assert.ok(path.includes(p));
+  for(let i=1;i<path.length;i++) {
+    const dx=Math.abs(path[i][0]-path[i-1][0]),dy=Math.abs(path[i][1]-path[i-1][1]);
+    assert.ok(dx<1e-6 || dy<1e-6 || Math.abs(dx-dy)<1e-6);
+  }
+});
+
+test('renames, line style, colour and thickness appear safely in export markup',()=>{
+  const data=initialise(exampleNetwork()), opts={labels:true,legend:true,fontSize:13};
+  const [,other]=data.lines;
+  const original=geometry(data,opts).paths.get(other);
+  Object.assign(data.lines[0],{name:'Line <a>',colour:'#0102fe',width:12,style:'Dashed',routing:'Geographic'});
+  data.stations[0].name='A & B';
+  const geo=geometry(data,opts);
+  assert.equal(geo.paths.get(other),original);
+  const svg=mapContents(data,geo,opts,null);
+  assert.match(svg,/Line &lt;a&gt;/);
+  assert.match(svg,/A &amp; B/);
+  assert.match(svg,/stroke="#0102fe" stroke-width="12" stroke-dasharray/);
+  assert.doesNotMatch(svg,/NaN|undefined|<a>/);
+});

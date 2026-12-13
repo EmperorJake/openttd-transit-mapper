@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Transit Mapper · OpenTTD</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true">
+        <rect width="36" height="36" rx="10" fill="#2864ed"/>
+        <path d="M8 26V16L16 8H28M8 26H19L28 17V8" stroke="white" stroke-width="3" fill="none"/>
+        <g fill="white"><circle cx="8" cy="26" r="4"/><circle cx="28" cy="8" r="4"/><circle cx="8" cy="16" r="3"/><circle cx="19" cy="26" r="3"/></g>
+        <path d="M8 26L17 17H28" stroke="white" stroke-width="2.8" fill="none"/>
+      </svg>
+      <span>Transit Mapper</span>
+    </div>
+    <i class="divider"></i>
+    <button id="project" title="Rename map"><span></span><i data-icon="Pencil"></i></button>
+    <span id="sample">Sample</span>
+    <div class="spacer"></div>
+    <button class="icon" id="undo" title="Undo (Ctrl+Z)" aria-label="Undo"><i data-icon="Undo2"></i></button>
+    <button class="icon" id="redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo"><i data-icon="Redo2"></i></button>
+    <i class="divider"></i>
+    <button class="outlined" id="import"><i data-icon="Upload"></i><span>Import files</span></button>
+    <button class="primary" id="export"><i data-icon="Download"></i>Export<i data-icon="ChevronDown"></i></button>
+  </header>
+  <main>
+    <aside>
+      <nav>
+        <button id="lines"><i data-icon="Route"></i>Lines <b></b></button>
+        <button id="stations"><i data-icon="CircleDot"></i>Stations <b></b></button>
+      </nav>
+      <div id="filter">
+        <label class="search"><i data-icon="Search"></i><input type="search" placeholder="Search" aria-label="Search"></label>
+        <button class="outlined" id="groups" title="Filter lines by vehicle or group"><i data-icon="ListFilter"></i>Filter</button>
+      </div>
+      <div id="list"></div>
+      <section id="editor"></section>
+    </aside>
+    <div id="canvas">
+      <svg id="drawing" xmlns="http://www.w3.org/2000/svg" aria-label="Transit map"></svg>
+      <div class="float tools">
+        <button class="icon active" id="select" title="Select" aria-label="Select"><i data-icon="MousePointer2"></i></button>
+        <button class="icon" id="hand" title="Pan" aria-label="Pan"><i data-icon="Hand"></i></button>
+      </div>
+      <button class="float" id="display"><i data-icon="Layers"></i>Map options<i data-icon="ChevronDown"></i></button>
+      <div id="summary"></div>
+      <div class="float zoom">
+        <button class="icon" id="minus" title="Zoom out"><i data-icon="Minus"></i></button>
+        <button id="percent" title="Reset zoom"></button>
+        <button class="icon" id="plus" title="Zoom in"><i data-icon="Plus"></i></button>
+        <i class="divider"></i>
+        <button class="icon" id="fit" title="Fit map to view"><i data-icon="Maximize"></i></button>
+      </div>
+      <div id="renderStatus" role="status" hidden></div>
+      <div id="empty" hidden>No visible routes <button>Show all lines</button></div>
+    </div>
+  </main>
+  <div id="popover" hidden></div>
+  <dialog>
+    <form id="modal">
+      <div class="heading"><h2></h2><button type="button" class="icon close" title="Close"><i data-icon="X"></i></button></div>
+      <div id="content"></div>
+      <p id="error" role="alert"></p>
+      <footer><button type="button" class="outlined close">Cancel</button><button type="submit" class="primary"></button></footer>
+    </form>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <script src="icons.js"></script>
+  <script src="network.js"></script>
+  <script src="sample.js"></script>
+  <script src="map.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
