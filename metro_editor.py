@@ -1,5 +1,5 @@
 """Adapter between the local editor and the JGRPP metro CLI."""
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from functools import partial
 from io import BytesIO
@@ -28,12 +28,26 @@ def from_save(path):
     lines = []
     for route in mapper.vehicle_routes(parsed):
         calls = set(route["calls"])
-        stops = [s for s in route["stops"] if s in calls and s in records and not records[s]["via"]]
-        edges = {metro.edge(a, b) for a, b in pairwise(stops) if a != b}
+        sequence = route["stops"]
+        stops = [j for j,s in enumerate(sequence) if s in calls and s in records and not records[s]["via"]]
+        edges, vias = set(), defaultdict(dict)
+        for j,k in pairwise(stops):
+            a,b = sequence[j],sequence[k]
+            if a==b:
+                continue
+            link = metro.edge(a,b)
+            edges.add(link)
+            between = sequence[j+1:k]
+            for sid in (between if a<b else reversed(between)):
+                if sid in records and sid not in link:
+                    r = records[sid]
+                    vias[link][sid] = (metro.Station(r["name"],r["tile_x"],r["tile_y"]),
+                                       "Waypoint" if r["via"] else "Via")
         if edges:
             lines.append(metro.Line(
                 route["name"] or f"Group {route['group_id']}", "", edges, route["vehicle_type"],
-                group=tuple(s for s in reversed(route["ancestors"][1:]) if s)))
+                group=tuple(s for s in reversed(route["ancestors"][1:]) if s), vias=dict(vias),
+                waypoints={leg:{tuple((s.y,s.x) for s,_ in pts.values())} for leg,pts in vias.items()}))
     if not lines:
         raise ValueError("No grouped rail or road services found in this save.")
     metro.assign_line_colors(lines)
@@ -81,17 +95,90 @@ def load_project(files, save):
     return Project(stations, lines, evidence, warnings)
 
 
+def adjacency(edges):
+    graph = defaultdict(set)
+    for a,b in edges:
+        graph[a].add(b)
+        graph[b].add(a)
+    return graph
+
+
 def line_details(line):
-    # The CLI stores an edge graph, not a sequence. Keep true endpoints for
-    # optional badges and use the whole graph for stop membership.
-    degree = Counter(s for link in sorted(line.edges) for s in link)
-    ends = [sid for sid, count in degree.items() if count == 1]
-    stops = list(degree)
-    if len(ends) >= 2:
-        stops = [ends[0], *(s for s in stops if s not in ends[:2]), ends[1]]
-    return dict(name=line.name, mode=line.mode, group=line.group, stops=stops,
+    # Traverse each branch from a terminus, inserting pass-through orders
+    # between the calls they belong to, even when IDs are out of order.
+    graph = adjacency(line.edges)
+    stops, roles = {}, {}
+    for root in sorted(graph, key=lambda s:(len(graph[s])!=1,s)):
+        if root in stops:
+            continue
+        pending = [(None,root)]
+        while pending:
+            parent,sid = pending.pop()
+            if parent is not None:
+                points = line.vias.get(metro.edge(parent,sid),{})
+                for v in (points if parent<sid else reversed(points)):
+                    if v not in graph:
+                        stops[v] = None
+                        roles[v] = points[v][1]
+            if sid not in stops:
+                stops[sid] = None
+                pending.extend((sid,n) for n in sorted(graph[sid],reverse=True) if n!=parent)
+    return dict(name=line.name, mode=line.mode, group=line.group, stops=list(stops),
+                calls=[s for s in stops if s in graph], viaKinds=roles,
                 colour=line.color, width=line.stroke_width,
                 style="Dashed" if line.mode == "ship" else "Solid")
+
+
+def trim_edges(edges, hidden):
+    """Prune hidden leaves repeatedly. Internal stops still guide the path."""
+    graph = adjacency(edges)
+    leaves = [s for s in graph if s in hidden and len(graph[s])==1]
+    while leaves:
+        sid = leaves.pop()
+        if graph[sid]:
+            other = graph[sid].pop()
+            graph[other].remove(sid)
+            if len(graph[other])==1 and other in hidden:
+                leaves.append(other)
+    return {(a,b) for a,b in edges if b in graph[a]}
+
+
+def edited_route(line, shown, hidden, evidence, owner):
+    # When a waypoint is displayed it becomes an anchor on its original leg.
+    # Divide any recorded path at the closest successive trace samples.
+    edges, waypoints, ferries = set(), {}, {}
+    mode = "tram" if line.mode=="road" else line.mode
+    for leg in sorted(line.edges):
+        a,b = leg
+        points = line.vias.get(leg,{})
+        via = [s for s in points if s in shown and s not in hidden]
+        ferry = evidence.ferry_paths.get((leg,owner)) if evidence else None
+        if not via:
+            edges.add(leg)
+            if leg in line.waypoints:
+                waypoints[leg] = line.waypoints[leg]
+            if ferry:
+                ferries[leg] = ferry
+            continue
+        trace = ferry or (evidence.traces.get((mode,leg)) if evidence else None)
+        path = trace or tuple((s.y,s.x) for s,_ in points.values())
+        start = 0
+        for u,v in pairwise([a,*via,b]):
+            end = len(path)
+            if v!=b and start<len(path):
+                point = points[v][0]
+                end = min(range(start,len(path)),key=lambda j:metro.distance(path[j],(point.y,point.x)))
+            link = metro.edge(u,v)
+            part = path[start:end]
+            oriented = part if u<v else part[::-1]
+            edges.add(link)
+            waypoints[link] = {oriented}
+            if ferry and oriented:
+                ferries[link] = oriented
+            start = end+1
+    if hidden:
+        edges = trim_edges(edges,hidden)
+    return edges,waypoints,{leg:p for leg,p in ferries.items() if leg in edges}
 
 
 class EditorCanvas(metro.Canvas):
@@ -157,9 +244,14 @@ class Project:
             self._layout_key = key
         return self._paths
 
+    def all_stations(self):
+        extra = {sid:s for line in self.lines for points in line.vias.values()
+                 for sid,(s,_) in points.items()}
+        return {**self.stations, **{i:s for i,s in extra.items() if i not in self.stations}}
+
     def describe(self):
         return dict(stations=[dict(id=i, name=s.name or f"Station {i}", x=s.y, y=s.x)
-                              for i,s in self.stations.items()],
+                              for i,s in self.all_stations().items()],
                     lines=[line_details(line) for line in self.lines],
                     water=self.evidence is not None, warnings=self.warnings)
 
@@ -168,7 +260,9 @@ class Project:
         edits = state.get("lines", {})
         names = state.get("stations", {})
         lines = []
-        owners = {}
+        hidden = set(state.get("hiddenStations",[]))
+        labels = {int(s):value for s,value in state.get("stationLabels",{}).items() if type(value) is bool}
+        paths = {}
         for i, source in enumerate(self.lines):
             edit = edits.get(str(i), {})
             if edit.get("hidden"):
@@ -176,8 +270,13 @@ class Project:
             color = edit.get("colour", source.color)
             if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
                 raise ValueError("Choose a valid RGB colour.")
-            owners[i] = len(lines)
-            lines.append(replace(source, index=i, name=clean(edit.get("name", source.name)),
+            edges,waypoints,ferries = edited_route(source,set(edit.get("shownVia",[])),hidden,self.evidence,i)
+            if len({s for leg in edges for s in leg if s not in hidden}) < 2:
+                continue
+            if edit.get("routing")=="Geographic":
+                paths.update({(leg,len(lines)):path for leg,path in ferries.items()})
+            lines.append(replace(source, index=i, edges=edges, waypoints=waypoints,
+                                 name=clean(edit.get("name", source.name)),
                                  color=color, width=max(1, min(24, int(edit.get("width", source.stroke_width)))),
                                  style=edit.get("style", "Dashed" if source.mode=="ship" else "Solid"),
                                  category=edit.get("category", ""),
@@ -191,13 +290,9 @@ class Project:
                     line.width = min(2,line.width)
         used = metro.network_links(lines)[1]
         stations = {sid:replace(s, name=clean(names.get(str(sid), s.name)))
-                    for sid,s in self.stations.items() if sid in used}
+                    for sid,s in self.all_stations().items() if sid in used}
         evidence = self.evidence
         if evidence:
-            # Ferry traces refer to line indices. Filtering must never transfer
-            # a hidden line's waypoints to a different service.
-            paths = {(edge,owners[i]):path for (edge,i),path in evidence.ferry_paths.items()
-                     if i in owners and lines[owners[i]].geographic}
             evidence = replace(evidence, ferry_paths=paths)
 
         dimensions = None
@@ -213,4 +308,5 @@ class Project:
             canvas_factory=factory, show_labels=options.get("labels", True),
             font_size=max(7,min(32,int(options.get("fontSize",14)))), overlay=overlay,
             show_legend=options.get("legend",True), show_water=options.get("water",True),
-            interactive=output=="preview", router=self.route)
+            interactive=output=="preview", router=self.route,
+            hidden_stations=hidden, label_overrides=labels)

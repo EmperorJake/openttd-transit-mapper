@@ -30,4 +30,7 @@ for (const format of ['preview','svg','png']) {
   if (format==='png') assert.deepEqual([...bytes.slice(0,4)],[137,80,78,71]);
   else assert.match(decode(bytes),/>Edited line<\/text>/);
 }
-console.log('Packaged mapper imported JSON, edited a line and rendered preview, SVG and PNG.');
+const trimmed = decode(request('render',{...state,format:'svg',hiddenStations:[1],stationLabels:{2:false}}));
+assert.doesNotMatch(trimmed,/data-station-id="1"|>Stop 2<\/text>/);
+assert.match(trimmed,/data-station-id="2"/);
+console.log('Packaged mapper imported JSON, edited a line and stations and rendered preview, SVG and PNG.');

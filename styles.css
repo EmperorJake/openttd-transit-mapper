@@ -41,6 +41,13 @@ nav button.active{color:var(--blue)}
 nav button.active:after{content:"";height:2px;background:#2864ed;position:absolute;bottom:-1px;left:0;right:0}
 nav button.active b{background:#eaf1ff}
 #filter{padding:14px 14px 0;display:flex;gap:8px}
+#stationLine{padding:12px 14px 0}
+#stationLine select{border-left:5px solid var(--line);font-weight:600}
+#stationLine:not([hidden])+#filter{padding-top:8px}
+#editor label.station-visibility{display:flex;align-items:center;gap:7px;cursor:pointer}
+.station-visibility input{margin:0}
+#editor p.hint{font-size:12px;color:var(--muted);margin-top:7px}
+.row .pick small{max-width:85px;text-overflow:ellipsis;overflow:hidden}
 .search{display:flex;align-items:center;color:var(--muted);padding:0 9px;gap:7px;min-width:0}
 .search input{box-shadow:none;outline:none;border:none;padding:0;height:100%}
 #list{padding:15px 12px;overflow:auto;scrollbar-width:thin;max-height:max(265px,36vh)}

@@ -17,7 +17,8 @@ function bounds(points) {
 // neighbourhood on the grid, fixing busy junctions before their branches.
 function snapStations(data) {
   const links=new Map(data.stations.map(s=>[s.id,new Set()]));
-  for (const {stops} of data.lines) {
+  for (const l of data.lines) {
+    const stops=l.stops.filter(id=>!l.viaKinds[id]);
     for (let j=1;j<stops.length;j++) {
       links.get(stops[j-1]).add(stops[j]);
       links.get(stops[j]).add(stops[j-1]);
@@ -46,17 +47,60 @@ function snapStations(data) {
     if (!s.diagram) s.diagram=[x*grid,y*grid];
     occupied.add(String(s.diagram));
   }
+  // Straighten runs between fixed endpoints and transfers.
+  for (const l of data.lines) {
+    const calls=l.entries.filter(s=>!l.viaKinds[s.id]);
+    if (l.stops[0]===l.stops.at(-1)) continue;
+    let start=0;
+    for (let i=1;i<calls.length;i++) {
+      if (i!==calls.length-1 && calls[i].lines.length===1) continue;
+      const a=calls[start].diagram, b=calls[i].diagram;
+      const dx=b[0]-a[0],dy=b[1]-a[1],length=Math.max(Math.abs(dx),Math.abs(dy));
+      if (length>=2*grid*(i-start)) {
+        const at=(d,t)=>Math.sign(d)*Math.min(Math.abs(d),t);
+        for (let j=start+1;j<i;j++) {
+          const t=grid*Math.round(length*(j-start)/(i-start)/grid);
+          const p=[a[0]+at(dx,t),a[1]+at(dy,t)];
+          if (!occupied.has(String(p))) {
+            occupied.delete(String(calls[j].diagram));
+            calls[j].diagram=p;
+            occupied.add(String(p));
+          }
+        }
+      }
+      start=i;
+    }
+  }
+}
+
+function pointHidden(l,s) {
+  return s.hidden || (!!l.viaKinds[s.id] && !l.shownVia.includes(s.id));
+}
+
+function visibleStops(l) {
+  return l.entries.filter(s=>!pointHidden(l,s));
+}
+
+function activeLines(data) {
+  return data.lines.filter(l=>!l.hidden && visibleStops(l).length>=2);
 }
 
 function initialise(data) {
   const {lines,stations} = data;
-  data.byId = new Map(stations.map((s,i) => [s.id, Object.assign(s,{i, lines:[], original:s.name})]));
+  data.byId = new Map(stations.map((s,i) => [s.id, Object.assign(s,{i, lines:[], original:s.name,
+    nameMode:'Auto',hidden:false})]));
   lines.forEach((l,i) => {
-    const ids = [...new Set(l.calls || l.stops)].filter(id => !data.byId.get(id).via);
-    ids.forEach(id => data.byId.get(id).lines.push(i));
+    l.entries = [...new Set(l.stops)].map(id=>data.byId.get(id));
+    l.viaKinds ??= {};
+    l.shownVia = [];
+    const ids = new Set(l.calls || l.stops);
+    for (const s of l.entries) {
+      if (ids.has(s.id)) s.lines.push(i);
+      else l.viaKinds[s.id] ??= 'Via';
+    }
     const initial = {name:l.name, colour:l.colour || palette[i%palette.length],
       width:l.width || (l.mode==='tram'?4:8), style:l.style || 'Solid', routing:'Diagrammatic', category:'Metro'};
-    Object.assign(l,initial,{i,initial,count:ids.length,hidden:false});
+    Object.assign(l,initial,{i,initial,hidden:false});
   });
   if (data.project) return data;
   if (!data.sample) {
@@ -79,7 +123,6 @@ function initialise(data) {
     // Avoid coincident markers when snapping nearby stops to the diagram grid.
     const occupied = new Set();
     for (const s of stations) {
-      if (s.via) continue;
       const [x,y]=s.diagram;
       let step=0;
       while (!s.lines.some(i=>lines[i].corridors) && occupied.has(String(s.diagram))) {
@@ -132,7 +175,7 @@ function diagramPath(points) {
 }
 
 function geometry(data, options) {
-  const lines=data.lines.filter(l=>!l.hidden);
+  const lines=activeLines(data);
   const geographic=new Set(lines.filter(l=>l.routing==='Geographic').flatMap(l=>l.stops));
   const positions=new Map();
   for (const s of data.stations) {
@@ -140,16 +183,28 @@ function geometry(data, options) {
     positions.set(s.id, geographic.has(s.id) ? s.geo : s.diagram);
   }
   const anchors=new Set(positions.values());
-  const paths=new Map(), drawn=[];
+  const paths=new Map(), drawn=[], services=new Map(), routes=new Map();
   for (const l of lines) {
-    const points=l.stops.map(id=>positions.get(id));
-    const moved=l.stops.some(id=>!same(positions.get(id),data.byId.get(id).diagram));
+    const visible=visibleStops(l);
+    for (const s of visible) {
+      if (!services.has(s)) services.set(s,[]);
+      services.get(s).push(l);
+    }
+    const ids=visible.map(s=>s.id);
+    routes.set(l,ids);
+    const loop=l.stops[0]===l.stops.at(-1);
+    const first=loop?0:l.stops.indexOf(ids[0]);
+    const last=loop?l.stops.length-1:l.stops.lastIndexOf(ids.at(-1));
+    const route=l.stops.slice(first,last+1);
+    const points=route.filter(id=>l.routing==='Geographic' || !l.viaKinds[id] || l.shownVia.includes(id)).map(id=>positions.get(id));
+    const moved=route.some(id=>!same(positions.get(id),data.byId.get(id).diagram));
     let pathsForLine, radius=0;
     if (l.routing==='Geographic') {
-      pathsForLine=[points.flatMap((p,i)=>[p,...(l.track?.[i]||[])])];
+      pathsForLine=[points.flatMap((p,i)=>i===points.length-1?[p]:[p,...(l.track?.[i+first]||[])])];
     } else if (!moved && l.corridors) pathsForLine=l.corridors;
     else if (l.shape && !moved) {
-      pathsForLine=[l.shape.map(p=>Array.isArray(p)?p:positions.get(p))];
+      const shape=l.shape.slice(l.shape.indexOf(ids[0]),l.shape.lastIndexOf(ids.at(-1))+1);
+      pathsForLine=[shape.map(p=>Array.isArray(p)?p:positions.get(p))];
       radius=18;
     } else {
       pathsForLine=[diagramPath(points)];
@@ -159,10 +214,8 @@ function geometry(data, options) {
     for (const path of pathsForLine) for (const p of path) drawn.push(p);
   }
   const hasTrain=lines.some(l=>l.mode==='train');
-  const stops=data.stations.filter(s=>!s.via && s.lines.some(i=>{
-    const l=data.lines[i];
-    return !l.hidden && !(options.overlay && hasTrain && l.mode==='tram');
-  }));
+  const stops=data.stations.filter(s=>services.has(s) && (s.nameMode==='Show' ||
+    !options.overlay || !hasTrain || services.get(s).some(l=>l.mode!=='tram')));
   let box={x:0,y:0,w:1040,h:720};
   if (!data.sample && drawn.length) {
     box=bounds(drawn);
@@ -179,7 +232,7 @@ function geometry(data, options) {
       box.w+=width;
     }
   }
-  return {lines,positions,paths,stops,box,mapBox,legend,hasTrain};
+  return {lines,positions,paths,stops,box,mapBox,legend,hasTrain,services,routes};
 }
 
 function lineSVG(line,d,background,width=line.width) {
@@ -209,7 +262,7 @@ function stationSVG(data,geo,options,fg,bg,selected) {
   const ordered=stops.slice().sort((a,b)=>(b===selected)-(a===selected)||b.lines.length-a.lines.length);
   for (const s of ordered) {
     const [x,y]=positions.get(s.id);
-    const lines=s.lines.map(i=>data.lines[i]).filter(l=>!l.hidden);
+    const lines=geo.services.get(s);
     const l=lines[0], transfer=lines.length>1;
     const r=transfer?10:Math.max(5.5,l.width/2+2);
     const colour = transfer?fg:l.colour;
@@ -218,7 +271,9 @@ function stationSVG(data,geo,options,fg,bg,selected) {
     markers+=`<g data-station="${s.i}" transform="translate(${x} ${y})"><title>${esc(s.name)}</title>
       <circle r="14" fill="transparent"/>${s===selected?'<circle class="selection" r="15" stroke="#3169f9" stroke-width="2" fill="none"/>':''}
       <g fill="${bg}" stroke="${colour}" stroke-width="${transfer?3.5:3}">${shape}</g></g>`;
-    if (!options.labels) continue;
+    const route=geo.routes.get(l);
+    const minor=!transfer && l.mode==='tram' && route[0]!==s.id && route.at(-1)!==s.id;
+    if (s.nameMode==='Hide' || (s.nameMode!=='Show' && (!options.labels || minor))) continue;
     const tw=size*.57*s.name.length+5;
     const choices = s.label && s.name===s.original ? [s.label] : ['tr','br','tl','bl','t','b','r','l'];
     for (const side of choices) {
@@ -231,7 +286,7 @@ function stationSVG(data,geo,options,fg,bg,selected) {
       const rect=[left,top,left+tw,top+size*1.26];
       if (choices.length>1) {
         if (left<box.x || left+tw>box.x+box.w) continue;
-        if (s!==selected && occupied.some(([a,b,c,d])=>left<c && rect[2]>a && top<d && rect[3]>b)) continue;
+        if (s!==selected && s.nameMode!=='Show' && occupied.some(([a,b,c,d])=>left<c && rect[2]>a && top<d && rect[3]>b)) continue;
       }
       occupied.push(rect);
       labels+=`<text data-station="${s.i}" x="${tx}" y="${ty}" dy=".35em" text-anchor="${align}" font-weight="${transfer?700:550}">${esc(s.name)}</text>`;
@@ -245,12 +300,13 @@ function routeBadges(data,geo,bg) {
   let badges='';
   const used=new Set();
   for (const l of geo.lines) {
+    const stops=geo.routes?.get(l) || l.stops;
     for (const end of [0,-1]) {
-      const id=l.stops.at(end);
+      const id=stops.at(end);
       if (used.has(id)) continue;
       used.add(id);
       let [x,y]=geo.positions.get(id);
-      const [a,b]=geo.positions.get(l.stops.at(end===0?1:-2));
+      const [a,b]=geo.positions.get(stops.at(end===0?1:-2));
       const angle=Math.atan2(y-b,x-a);
       let dx=Math.cos(angle)*33, dy=Math.sin(angle)*33;
       if (data.sample && l.i===3 && end===-1) [dx,dy]=[0,-32];

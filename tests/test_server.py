@@ -7,7 +7,7 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 from cli import json_metro_map as metro, metro_save
-from metro_editor import from_save, load_project
+from metro_editor import from_save, load_project, line_details, trim_edges
 import mapper
 
 
@@ -57,6 +57,7 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0].group, ("Local",))
         self.assertEqual(lines[0].edges, {(1,4)})
+        self.assertEqual(line_details(lines[0])["viaKinds"], {2:"Via",3:"Waypoint"})
 
     def test_unrelated_save_warns_and_keeps_json(self):
         with patch.object(metro_save, "read_save", side_effect=ValueError("wrong save")):
@@ -135,6 +136,63 @@ class RenderTests(unittest.TestCase):
         doc[0]["data"]["groups"].append(service("Ferry","ship",[5,6]))
         project=load_project(doc,b"")
         self.assertEqual(project.lines[0].edges,{(1,5),(5,6)})
+
+    def test_labels_override_tram_dots_and_global_default(self):
+        state = {**self.state, "stationLabels":{"6":True, "2":False}}
+        for output in ("preview","svg"):
+            svg = self.project.render(state,output)
+            self.assertIn(b'>Stop 6</text>',svg)
+            self.assertNotIn(b'>Stop 2</text>',svg)
+            self.assertIn(b'data-station-id="2"',svg)
+        state["options"] = {"overlay":True, "labels":False}
+        svg = self.project.render(state,"svg")
+        self.assertIn(b'>Stop 6</text>',svg)
+        self.assertNotIn(b'>Stop 1</text>',svg)
+
+    def test_trim_hidden_termini_but_keep_internal_routes(self):
+        edges = {(1,2),(2,3),(3,4),(4,5),(3,6)}
+        self.assertEqual(trim_edges(edges,{1,2,4}),{(3,4),(4,5),(3,6)})
+        self.assertEqual(trim_edges(edges,{3}),edges)
+        loop = {(1,2),(2,3),(1,3)}
+        self.assertEqual(trim_edges(loop,{2}),loop)
+        state = {**self.state,"hiddenStations":[1,6]}
+        svg = self.project.render(state,"preview")
+        self.assertNotIn(b'data-station-id="1"',svg)
+        self.assertNotIn(b'data-station-id="6"',svg)
+        self.assertNotIn(b'data-line="0"',svg)  # two-stop ferry now has one stop
+        self.assertNotIn(b'>Ferry</text>',svg)
+        self.assertIn(b'data-line="3"',svg)
+        self.assertIn(b'data-station-id="1"',self.project.render(self.state,"preview"))
+
+    def test_pass_points_follow_route_order_and_are_optional(self):
+        for mode,kind in (("train","Waypoint"),("ship","Buoy")):
+            doc=service("Local",mode,[1,5,3,2,4,2,3,5])
+            for order in doc["orderlists"][0]["order-data"]["orders"]:
+                if order["destination-id"]==5:
+                    order["type"]="go-to-waypoint"
+                if order["destination-id"]==3:
+                    order["stopping-pattern"]="go-nonstop-via"
+            project=load_project([{"name":"local.json","data":doc}],b"")
+            route=project.describe()["lines"][0]
+            self.assertEqual(route["stops"],[1,5,3,2,4])
+            self.assertEqual(route["calls"],[1,2,4])
+            self.assertEqual(route["viaKinds"],{5:kind,3:"Via"})
+            svg=project.render(self.state,"preview")
+            self.assertNotIn(b'data-station-id="5"',svg)
+            self.assertNotIn(b'data-station-id="3"',svg)
+            for routing in ("Geographic","Diagrammatic"):
+                state={**self.state,"lines":{"0":{"shownVia":[5],"routing":routing}}}
+                svg=project.render(state,"svg")
+                self.assertIn(b'data-station-id="5"',svg)
+                self.assertNotIn(b'data-station-id="3"',svg)
+                self.assertEqual(project.lines[0].edges,{(1,2),(2,4)})
+
+    def test_straighten_meandering_run_without_moving_transfers(self):
+        grid={1:(0,0),2:(2,-8),3:(9,9),4:(13,-6),5:(20,0),6:(20,8)}
+        links={(1,2):[0],(2,3):[0],(3,4):[0],(4,5):[0],(5,6):[1]}
+        metro.straighten_runs(grid,links,set())
+        self.assertEqual([grid[i] for i in range(1,6)],[(x,0) for x in range(0,21,5)])
+        self.assertEqual(grid[6],(20,8))
 
     def test_reject_invalid_colour(self):
         self.state.update(lines={"1":{"colour":'red" onload="invalid'}})

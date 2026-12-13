@@ -6,22 +6,24 @@ function parseNetwork(files) {
   function readOrderList(item, hierarchy, filename) {
     const data = item['order-data'] || item;
     if (!Array.isArray(data.orders)) return;
-    const stops = [], calls = new Set();
+    const stops = [], calls = new Set(), viaKinds = Object.create(null);
     for (const order of data.orders) {
-      if (!['go-to-station', 'go-to-waypoint'].includes(order.type)) continue;
+      if (!['go-to-station', 'go-to-waypoint', 'go-to-buoy', 'buoy'].includes(order.type)) continue;
       const { X, Y } = order['destination-location'] || {};
       if (![X,Y].every(n => Number.isFinite(n) && Math.abs(n) <= 1e6)) {
         throw Error(filename + ' contains a destination without valid tile coordinates.');
       }
       const id = order['destination-id'] ?? (X + ',' + Y);
       if (!['number','string'].includes(typeof id)) throw Error('Invalid destination ID in ' + filename);
-      const station = {id, name: String(order['destination-name'] || 'Station ' + id),
-        x:Y, y:X, via:order.type === 'go-to-waypoint'};
+      const role=order.type==='go-to-station' ? (order['stopping-pattern']?.includes('via')?'Via':null) :
+        order.type==='go-to-waypoint' && data['vehicle-type']!=='ship' ? 'Waypoint' : 'Buoy';
+      const station = {id, name: String(order['destination-name'] || (role || 'Station')+' '+id), x:Y, y:X};
       const existing = stations.get(id);
       if (existing && (existing.x !== station.x || existing.y !== station.y)) {
         throw Error('Conflicting locations for ' + station.name + '. Choose exports from the same game.');
       }
-      if (!station.via && !order['stopping-pattern']?.includes('via')) calls.add(id);
+      if (role) viaKinds[id]=role;
+      else calls.add(id);
       stations.set(id, station);
       if (stops.at(-1) !== id) stops.push(id);
     }
@@ -50,7 +52,8 @@ function parseNetwork(files) {
     const name = data['vehicle-group-name'] || path.at(-1) ||
       [stations.get(stops[0]).name, stations.get(stops.at(-1)).name].join(' – ');
     const mode = data['vehicle-type'] || 'train';
-    lines.push({name:String(name), group:path.slice(0,-1).map(String), mode:mode === 'road' ? 'tram' : mode, stops, calls:[...calls]});
+    for (const id of calls) delete viaKinds[id];
+    lines.push({name:String(name), group:path.slice(0,-1).map(String), mode:mode === 'road' ? 'tram' : mode, stops, calls:[...calls],viaKinds});
   }
 
   function walk(node, path, filename) {

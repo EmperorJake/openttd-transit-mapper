@@ -61,7 +61,7 @@ function commitField(object,after) {
 }
 function apply(changes,key) {
   for (const edit of changes) Object.assign(edit.object,edit[key]);
-  render(changes.some(e=>'hidden' in e.after || 'routing' in e.after || 'legend' in e.after || (options.legend && 'name' in e.after)));
+  render(changes.some(e=>'hidden' in e.after || 'shownVia' in e.after || 'routing' in e.after || 'legend' in e.after || (options.legend && 'name' in e.after)));
 }
 function step(from,to,key) {
   if (!from.length) return;
@@ -94,7 +94,12 @@ function selectItem(type, item, fromMap=false) {
   if (switching || fromMap) $('#filter input').value='';
   tab=type;
   if (tab==='lines') line=item||line;
-  else station=item || station || data.stations.find(s=>s.lines.length);
+  else {
+    if (fromMap && item && (!activeLines(data).includes(line) || !visibleStops(line).includes(item))) {
+      line=activeLines(data).find(l=>l.entries.includes(item) && !pointHidden(l,item)) || line;
+    }
+    station=item || (line.entries.includes(station) ? station : line.entries[0]);
+  }
   render();
   if (fromMap || switching) {
     $('#list .selected')?.scrollIntoView({block:'nearest'});
@@ -106,38 +111,60 @@ function selectItem(type, item, fromMap=false) {
 }
 $('#lines').onclick=()=>selectItem('lines');
 $('#stations').onclick=()=>selectItem('stations');
+$('#stationLine select').onchange=e=>{
+  line=data.lines[e.target.value];
+  $('#filter input').value='';
+  $('#list').scrollTop=0;
+  selectItem('stations',line.entries[0]);
+};
 $('#filter input').oninput=renderList;
 function badge(l) {
   return `<b class="code" style="background:${l.colour}">${lineCode(l.i)}</b>`;
 }
 function renderList() {
   const isLine=tab==='lines';
-  const stops=data.stations.filter(s=>s.lines.length);
+  const stops=line.entries;
   $('#lines b').textContent=data.lines.length;
   $('#stations b').textContent=stops.length;
   $('#lines').classList.toggle('active',isLine);
   $('#stations').classList.toggle('active',!isLine);
   $('#filter').hidden=isLine && data.sample;
   $('#groups').hidden=!isLine;
+  $('#stationLine').hidden=isLine;
+  if (!isLine) {
+    $('#stationLine').style.setProperty('--line',line.colour);
+    $('#stationLine select').innerHTML=data.lines.map(l=>
+      `<option value="${l.i}" ${l===line?'selected':''}>${lineCode(l.i)} · ${esc(l.name)}</option>`).join('');
+  }
   $('#filter input').placeholder='Search '+tab;
   const search=$('#filter input').value.trim().toLowerCase();
-  const entries=isLine?data.lines:stops.sort((a,b)=>a.name.localeCompare(b.name));
+  const entries=isLine?data.lines:stops;
   $('#list').innerHTML=entries.filter(item=>[item.name,...(item.group||[])].join(' ').toLowerCase().includes(search)).map(item=>{
     const selected=item===(isLine?line:station);
     const name=esc(item.name);
-    const prefix=isLine?badge(item):`<b class="dot" style="border-color:${item.lines.length===1?data.lines[item.lines[0]].colour:'#263448'}"></b>`;
-    const details=isLine?item.count+' stops':item.lines.map(lineCode).join(' · ');
+    const prefix=isLine?badge(item):`<b class="dot" style="border-color:${item.lines.length>1?'#263448':line.colour}"></b>`;
+    const details=isLine?visibleStops(item).length+' stops':line.viaKinds[item.id] || item.lines.map(lineCode).join(' · ');
     const title=isLine?[...item.group,item.name].map(esc).join(' / '):name;
-    const toggle=isLine?`<button class="icon visibility" title="${item.hidden?'Show':'Hide'} ${name}">${icon(item.hidden?'EyeOff':'Eye',17)}</button>`:'';
-    return `<div class="row ${selected?'selected':''} ${item.hidden?'off':''}" data-index="${item.i}">
+    const hidden=isLine?item.hidden:pointHidden(line,item);
+    const toggle=`<button class="icon visibility" title="${hidden?'Show':'Hide'} ${name}">${icon(hidden?'EyeOff':'Eye',17)}</button>`;
+    return `<div class="row ${selected?'selected':''} ${hidden?'off':''}" data-index="${item.i}">
       <button class="pick" title="${title}" aria-pressed="${selected}">${prefix}<span>${name}</span><small>${esc(details)}</small></button>${toggle}</div>`;
   }).join('') || '<p style="padding:10px">No matches</p>';
+}
+function visibilityEdits(s,show) {
+  if (!line.viaKinds[s.id]) return [[s,{hidden:!show}]];
+  const ids=line.shownVia.filter(id=>id!==s.id);
+  if (show) ids.push(s.id);
+  return [[line,{shownVia:ids}],...(show && s.hidden?[[s,{hidden:false}]]:[])];
 }
 $('#list').onclick=e=>{
   const row=e.target.closest('.row');
   if (!row) return;
   const item=data[tab][Number(row.dataset.index)];
-  if (e.target.closest('.visibility')) change([item,{hidden:!item.hidden}]);
+  if (e.target.closest('.visibility')) {
+    if (tab==='lines') change([item,{hidden:!item.hidden}]);
+    else change(...visibilityEdits(item,pointHidden(line,item)));
+  }
   else selectItem(tab,item);
 };
 
@@ -151,8 +178,15 @@ function renderEditor() {
   const title=isLine?'Line':'Station';
   const nameField=`<div class="heading"><h3>${title} settings</h3><button class="icon" id="reset" title="Reset ${title.toLowerCase()}">${icon('RotateCcw',16)}</button></div>
     <label for="rename">${title} name</label><input id="rename" maxlength="150" value="${esc(item.name)}">`;
-  const stationDetails=()=>`<label>Served by</label>${station.lines.map(i=>`<button data-open="${i}" class="chip">${badge(data.lines[i])}${esc(data.lines[i].name)}</button>`).join('')}
-    <button class="link" id="locate">${icon('Focus',16)} Locate on map</button>`;
+  const stationDetails=()=>`
+    <label class="station-visibility"><input type="checkbox" id="stationVisible" ${pointHidden(line,station)?'':'checked'}>Show ${line.viaKinds[station.id]?.toLowerCase() || 'station'} on map</label>
+    ${!line.viaKinds[station.id] && station.lines.length>1?'<p class="hint">Station visibility applies to all connecting lines.</p>':''}
+    <label>Station name on map</label>
+    <div class="segments" role="group" aria-label="Station name on map">
+    ${['Auto','Show','Hide'].map(mode=>`<button data-label="${mode}" class="${station.nameMode===mode?'active':''}" aria-pressed="${station.nameMode===mode}">${mode}</button>`).join('')}
+    </div>
+    ${station.lines.length?'<label>Served by</label>':''}${station.lines.map(i=>`<button data-open="${i}" class="chip">${badge(data.lines[i])}${esc(data.lines[i].name)}</button>`).join('')}
+    <button class="link" id="locate" ${pointHidden(line,station)?'disabled':''}>${icon('Focus',16)} Locate on map</button>`;
   const lineDetails=()=>`
     <div class="caption">Line colour<button class="link" id="rgb">Custom RGB</button></div>
     <div class="palette">
@@ -186,11 +220,19 @@ function renderEditor() {
     if (e.key==='Enter') input.blur();
     if (e.key==='Escape') {input.value=item.name;input.blur();}
   };
-  $('#reset').onclick=()=>change([item,isLine?item.initial:{name:item.original}]);
+  $('#reset').onclick=()=>{
+    if (isLine) change([line,line.initial]);
+    else change([station,{name:station.original,nameMode:'Auto'}],...visibilityEdits(station,!line.viaKinds[station.id]));
+  };
   if (!isLine) {
+    $('#stationVisible').onchange=e=>change(...visibilityEdits(station,e.target.checked));
+    for (const button of document.querySelectorAll('[data-label]')) button.onclick=()=>{
+      const nameMode=button.dataset.label;
+      change([station,{nameMode}],...(nameMode==='Show' && pointHidden(line,station)?visibilityEdits(station,true):[]));
+    };
     $('#locate').onclick=async()=>{
       const target=station;
-      if (station.lines.every(i=>data.lines[i].hidden)) change([data.lines[station.lines[0]],{hidden:false}]);
+      if (line.hidden) change([line,{hidden:false}]);
       if (options.overlay && !geo.stops.includes(target)) change([options,{overlay:false}]);
       if (data.project) await mapRequest?.ready;
       if (station!==target || !geo.positions.has(target.id)) return;
@@ -241,9 +283,11 @@ function mapState() {
   const {labels,legend,water,fontSize,overlay,exportWidth,exportHeight}=options;
   return {
     project:data.project, title:data.name,
-    lines:Object.fromEntries(data.lines.map(({i,name,colour,width,style,category,routing,hidden})=>
-      [i,{name,colour,width,style,category,routing,hidden}])),
+    lines:Object.fromEntries(data.lines.map(({i,name,colour,width,style,category,routing,hidden,shownVia})=>
+      [i,{name,colour,width,style,category,routing,hidden,shownVia}])),
     stations:Object.fromEntries(data.stations.filter(s=>s.name!==s.original).map(s=>[s.id,s.name])),
+    hiddenStations:data.stations.filter(s=>s.hidden).map(s=>s.id),
+    stationLabels:Object.fromEntries(data.stations.filter(s=>s.nameMode!=='Auto').map(s=>[s.id,s.nameMode==='Show'])),
     options:{labels,legend,water,fontSize,overlay,exportWidth,exportHeight}
   };
 }
@@ -255,7 +299,7 @@ function highlightStation() {
   const p=geo.positions.get(station.id);
   if (!p) return;
   const ring=document.createElementNS('http://www.w3.org/2000/svg','circle');
-  for (const [k,v] of Object.entries({cx:p[0],cy:p[1],r:18,stroke:'#2864ed',
+  for (const [k,v] of Object.entries({cx:p[0],cy:p[1],r:11,stroke:'#2864ed',
     'stroke-width':2,fill:'none',class:'selection','pointer-events':'none'})) ring.setAttribute(k,v);
   drawing.append(ring);
 }
@@ -274,7 +318,7 @@ function showMap(svg,fit) {
     positions.set(id,mark.localName==='circle'?[n('cx'),n('cy')]:[n('x')+n('width')/2,n('y')+n('height')/2]);
   }
   const resized=!geo || geo.box.w!==box.w || geo.box.h!==box.h;
-  geo={box,positions,lines:data.lines.filter(l=>!l.hidden),stops:data.stations.filter(s=>positions.has(s.id))};
+  geo={box,positions,lines:activeLines(data),stops:data.stations.filter(s=>positions.has(s.id))};
   if (options.dark) {
     const tones={'#FBFCFD':'#111722','#152635':'#f5f7fe','#495D6D':'#c3d3e7','#DCE4EB':'#45536a','#DDEFF7':'#1c354f'};
     for (const el of root.querySelectorAll('[fill],[stroke]')) {
@@ -285,7 +329,7 @@ function showMap(svg,fit) {
     }
   }
   if (options.badges) {
-    const lines=geo.lines.map(l=>({...l,stops:l.stops.filter(id=>positions.has(id))})).filter(l=>l.stops.length>1);
+    const lines=geo.lines.map(l=>({...l,stops:visibleStops(l).map(s=>s.id).filter(id=>positions.has(id))})).filter(l=>l.stops.length>1);
     root.insertAdjacentHTML('beforeend',routeBadges(data,{lines,positions},options.dark?'#111722':'#FBFCFD'));
   }
   if (options.grid) root.querySelector(':scope > rect')?.setAttribute('fill','transparent');
@@ -297,7 +341,7 @@ function showMap(svg,fit) {
 
 function drawProject(fit) {
   const state=mapState();
-  if (!data.lines.some(l=>!l.hidden)) {
+  if (!activeLines(data).length) {
     mapRequest=null;
     geo={box:{x:0,y:0,w:900,h:630},positions:new Map(),lines:[],stops:[]};
     drawing.replaceChildren();
@@ -416,7 +460,10 @@ drawing.onpointerup=drawing.onpointercancel=e=>{
   }
   drag=null;
 };
-$('#empty button').onclick=()=>change(...data.lines.map(l=>[l,{hidden:false}]));
+$('#empty button').onclick=()=>{
+  const items=data.lines.some(l=>visibleStops(l).length>=2) ? data.lines : [...data.lines,...data.stations];
+  change(...items.map(item=>[item,{hidden:false}]));
+};
 
 function popup(anchor,html) {
   pop.innerHTML=html;
@@ -603,7 +650,7 @@ function themedExport(width,height) {
 
 async function exportMap(type) {
   if (data.project) {
-    if (!data.lines.some(l=>!l.hidden)) return notify('Show at least one line to export.');
+    if (!activeLines(data).length) return notify('Show a line with at least two visible stations to export.');
     try {
       await mapRequest?.ready;
       if (!mapRequest?.svg) throw Error('Wait for the layout to finish before exporting.');

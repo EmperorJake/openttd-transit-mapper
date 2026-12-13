@@ -83,6 +83,9 @@ class Line:
     geographic: bool = False
     category: str = ""
     index: int = -1
+    # Optional pass-through points, in canonical edge order. Keep them out of
+    # the stopping graph and save validation until explicitly shown.
+    vias: dict = field(default_factory=dict)
 
     @property
     def stroke_width(self):
@@ -191,12 +194,17 @@ def edge(a, b):
     return (min(a, b), max(a, b))
 
 
-def stopping_links(orders, calls):
+def order_legs(orders, calls):
     """Find the next station on each possible path through cyclic orders."""
     conditions = [i for i,order in enumerate(orders) if order.get("type")=="conditional"]
     if not conditions:
-        sequence = [sid for sid,_ in calls.values()]
-        return {edge(a,b) for a,b in pairwise(sequence+sequence[:1]) if a!=b}
+        indices = list(calls)
+        for i,j in pairwise(indices+indices[:1]):
+            a,b = calls[i][0],calls[j][0]
+            if a != b:
+                between = orders[i+1:j] if i<j else orders[i+1:]+orders[:j]
+                yield edge(a,b), between if a<b else between[::-1]
+        return
     labels = {order["jump-from"]:i for i,order in enumerate(orders) if isinstance(order.get("jump-from"),str)}
     following = [((i+1)%len(orders),) for i in range(len(orders))]
     for i in conditions:
@@ -213,51 +221,56 @@ def stopping_links(orders, calls):
         if i not in reachable:
             reachable.add(i)
             todo.extend(following[i])
-    links = set()
     for i,(start,_) in calls.items():
         if i not in reachable:
             continue
         seen = set()
-        todo = list(following[i])
+        todo = [(j,[]) for j in following[i]]
         while todo:
-            j = todo.pop()
+            j,between = todo.pop()
             if j in seen:
                 continue
             seen.add(j)
             if j in calls:
                 destination = calls[j][0]
                 if start!=destination:
-                    links.add(edge(start,destination))
+                    yield edge(start,destination), between if start<destination else between[::-1]
             else:
-                todo.extend(following[j])
-    return links
+                todo.extend((k,between+[orders[j]]) for k in following[j])
 
 
-def ferry_waypoints(orders, calls):
-    # Conditional orders can describe several different sequences. Use the
-    # water graph alone unless the exported sequence is unambiguous.
-    if any(order.get("type")=="conditional" for order in orders):
-        return
-    stops = list(calls)
-    for i,j in pairwise(stops+stops[:1]):
-        a,b = calls[i][0],calls[j][0]
-        if a==b:
+def stopping_links(orders, calls):
+    return {link for link,_ in order_legs(orders,calls)}
+
+
+def pass_points(orders, mode, anonymous):
+    for order in orders:
+        kind = order.get("type")
+        if kind in ("go-to-buoy", "buoy") or (kind=="go-to-waypoint" and mode=="ship"):
+            role = "Buoy"
+        elif kind=="go-to-waypoint":
+            role = "Waypoint"
+        elif kind=="go-to-station" and order.get("stopping-pattern") in ("go-via","go-nonstop-via"):
+            role = "Via"
+        else:
             continue
-        between = orders[i+1:j] if i<j else orders[i+1:]+orders[:j]
-        via = []
-        for order in between:
-            if (order.get("type")=="go-to-waypoint" or
-                    order.get("stopping-pattern") in ("go-via","go-nonstop-via")):
-                location = order.get("destination-location")
-                if isinstance(location,dict) and all(type(location.get(axis)) is int for axis in ("X","Y")):
-                    via.append((location["Y"],location["X"]))
-        yield edge(a,b),tuple(via if a<b else reversed(via))
+        location = order.get("destination-location")
+        if not isinstance(location,dict) or not all(type(location.get(k)) is int for k in ("X","Y")):
+            continue
+        x,y = location["X"],location["Y"]
+        sid = order.get("destination-id")
+        if type(sid) is not int or sid < 0:
+            sid = anonymous.setdefault((role,x,y),-len(anonymous)-1)
+        name = str(order.get("destination-name") or f"{role} {abs(sid)}")
+        yield sid,(Station(name,x,y),role)
 
 
 def load_network(files):
     stations = {}
     patterns = defaultdict(set)
     navigation = defaultdict(lambda: defaultdict(set))
+    vias = defaultdict(lambda: defaultdict(dict))
+    anonymous = {}
     for path in files:
         try:
             document = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -279,7 +292,8 @@ def load_network(files):
 
                 orders = data.get("orders")
                 calls = dict(indexed_station_calls(orders))
-                legs = stopping_links(orders,calls)
+                segments = list(order_legs(orders,calls))
+                legs = {leg for leg,_ in segments}
                 if not legs:
                     continue
                 served = {sid for leg in legs for sid in leg}
@@ -295,9 +309,11 @@ def load_network(files):
 
                 route = (line_path, mode)
                 patterns[route].update(legs)
-                if mode=="ship":
-                    for leg,via in ferry_waypoints(orders,calls):
-                        navigation[route][leg].add(via)
+                for leg,between in segments:
+                    points = {sid:item for sid,item in pass_points(between,mode,anonymous) if sid not in leg}
+                    if points:
+                        vias[route][leg].update(points)
+                        navigation[route][leg].add(tuple((s.y,s.x) for s,_ in points.values()))
         except (OSError, UnicodeError, ValueError) as exc:
             raise ValueError(f"{path.name}: {exc}") from exc
 
@@ -312,7 +328,8 @@ def load_network(files):
         if repeated_paths[path] > 1:
             name += f" ({mode})"
         color = NAMED_LINE_COLORS.get(leaf,"")
-        lines.append(Line(name,color,patterns[path,mode],mode,dict(navigation[path,mode]),path[:-1]))
+        lines.append(Line(name,color,patterns[path,mode],mode,dict(navigation[path,mode]),path[:-1],
+                          vias=dict(vias[path,mode])))
     assign_line_colors(lines)
     return stations, lines
 
@@ -485,8 +502,8 @@ def distance(a, b):
     return max(dx, dy) + 0.42 * min(dx, dy)
 
 
-def align_stations(geography, links):
-    """Nudge stations by up to two grid cells to eliminate small doglegs."""
+def align_stations(geography, links, fixed=()):
+    """Prefer straight connections and distinct exits before fine geography."""
     neighbors = defaultdict(list)
     for (a,b),members in links.items():
         neighbors[a].append((b,members))
@@ -506,7 +523,7 @@ def align_stations(geography, links):
 
             def score(point):
                 x,y = point
-                penalty = 1.3 * distance(origin, point)
+                penalty = (1.3 if sid in fixed else .72) * distance(origin, point)
                 headings = {}
                 for other,_ in incident:
                     u,v = positions[other]
@@ -516,18 +533,80 @@ def align_stations(geography, links):
                     # as much of a bend as a much larger miss in this layout.
                     if gap:
                         penalty += 2.1 + 0.25*min(gap,4)
+                    if sid not in fixed:
+                        penalty += .14*distance(point,(u,v))
                     headings[other] = round(atan2(v-y,u-x)*4/pi)%8
+                if sid not in fixed:
+                    penalty += 5*(len(headings)-len(set(headings.values())))
                 for a,b in through:
                     penalty += (0, 2.6, 6, 10, 15)[4-heading_change(headings[a],headings[b])]
                 return penalty, distance(origin,point), point
 
             candidates = [positions[sid]]
-            for x in range(origin[0]-2,origin[0]+3):
-                for y in range(origin[1]-2,origin[1]+3):
+            radius = 2 if sid in fixed else 4
+            for x in range(origin[0]-radius,origin[0]+radius+1):
+                for y in range(origin[1]-radius,origin[1]+radius+1):
                     if all((x+a,y+b) not in occupied for a in (-1,0,1) for b in (-1,0,1)):
                         candidates.append((x,y))
             positions[sid] = min(candidates,key=score)
+    straighten_runs(positions, links, fixed)
     return positions
+
+
+def straighten_runs(positions, links, fixed):
+    """Space through stops along a straight run or a single 45-degree bend."""
+    adjacent = defaultdict(dict)
+    for (a,b),owners in links.items():
+        adjacent[a][b] = adjacent[b][a] = owners
+    # Lock junctions, changes in service and connections to geographic lines.
+    anchors = {s for s,near in adjacent.items()
+               if len(near)!=2 or len(set(map(tuple,near.values())))!=1 or s in fixed}
+    visited = set()
+    for start in sorted(anchors):
+        for second in sorted(adjacent[start]):
+            if edge(start,second) in visited:
+                continue
+            run = [start,second]
+            while run[-1] not in anchors:
+                run.append(next(s for s in adjacent[run[-1]] if s!=run[-2]))
+            visited.update(edge(a,b) for a,b in pairwise(run))
+            if len(run)<3 or run[-1]==start:
+                continue
+            a,b = positions[start],positions[run[-1]]
+            dx,dy = b[0]-a[0],b[1]-a[1]
+            length = max(abs(dx),abs(dy))
+            if length < 2*(len(run)-1):
+                continue
+            diagonal = min(abs(dx),abs(dy))
+            vx,vy = (dx>0)-(dx<0),(dy>0)-(dy<0)
+            axis = (vx,0) if abs(dx)>abs(dy) else (0,vy)
+            interior = set(run[1:-1])
+            outside = [p for s,p in positions.items() if s not in interior]
+            other = [(positions[u],positions[v]) for u,v in links
+                     if u not in interior and v not in interior]
+            # Avoid turning a genuine diversion around another line into a crossing.
+            choices = []
+            for offset in {0,length-diagonal}:
+                path = []
+                for i in range(len(run)):
+                    t = round(length*i/(len(run)-1))
+                    d = min(diagonal,max(0,t-offset))
+                    path.append((a[0]+vx*d+axis[0]*(t-d), a[1]+vy*d+axis[1]*(t-d)))
+                bend = (a[0]+axis[0]*offset+vx*(diagonal if not offset else 0),
+                        a[1]+axis[1]*offset+vy*(diagonal if not offset else 0))
+                segments = [(u,v) for u,v in pairwise([a,bend,b]) if u!=v]
+                if any(max(abs(x-u),abs(y-v))<2 for x,y in path[1:-1] for u,v in outside):
+                    continue
+                if any(segment_hits(u,v,(x-.6,y-.6,x+.6,y+.6))
+                       for u,v in segments for x,y in outside if (x,y) not in (a,b)):
+                    continue
+                if any(crosses(u,v,p,q) or any(segment_hits(p,q,(x-.6,y-.6,x+.6,y+.6))
+                                               for x,y in path[1:-1])
+                       for p,q in other for u,v in segments):
+                    continue
+                choices.append((sum(distance(positions[s],p) for s,p in zip(run,path)),path))
+            if choices:
+                positions.update(zip(run,min(choices)[1]))
 
 
 def parallel_neighbors(positions, links):
@@ -1160,7 +1239,8 @@ def render_map(stations, lines, title, base, evidence=None, *, schematic_ferries
 
 def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic_ferries=False,
                       canvas_factory=Canvas, show_legend=True, show_labels=True, font_size=14,
-                      overlay=False, show_water=True, interactive=False, router=route_network):
+                      overlay=False, show_water=True, interactive=False, router=route_network,
+                      hidden_stations=(), label_overrides=None):
     links, memberships = network_links(lines)
     # Keep termini and interchanges named. The ordinary stops along a local
     # road service use filled dots so they take up less room on the map.
@@ -1170,7 +1250,8 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
                    and local_calls[min(owners),sid]==2}
     geography = grid_stations(stations, memberships)
     corridors = infer_corridors(links,memberships,geography,lines,evidence,schematic_ferries=schematic_ferries)
-    positions = align_stations(geography,corridors)
+    fixed = {s for i,line in enumerate(lines) if line.geographic for link in line.edges for s in link}
+    positions = align_stations(geography,corridors,fixed)
     # Physical routes replace only their own lanes. All services still
     # participate in station alignment and share the same transfer markers.
     physical = {i for i,line in enumerate(lines) if line.geographic}
@@ -1224,7 +1305,7 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
     column_count = min((width-110)//min_column_width,desired_columns)
     column_width = (width-110)//column_count
     legend = list(legend_bands(groups,column_count))
-    has_interchanges = any(len(members)>1 for members in memberships.values())
+    has_interchanges = any(len(members)>1 for s,members in memberships.items() if s not in hidden_stations)
     modes = {drawing_mode(line.mode) for line in lines}
     mode_keys = [(mode,label) for mode,label in MODE_KEYS if mode in modes]
     legend_height = (59 if has_interchanges or mode_keys else 28)+sum(map(legend_band_height,legend))
@@ -1296,10 +1377,14 @@ def render_at_spacing(stations, lines, title, base, evidence, step, *, schematic
     for sid,(x,y) in pixels.items():
         w,h = marker_extents[sid]
         markers[sid] = padded((x-w,y-h,x+w,y+h),3)
-    hidden = {sid for sid,owners in memberships.items() if overlay and
-              all(drawing_mode(lines[i].mode)=="road" for i in owners)}
+    label_overrides = label_overrides or {}
+    hidden = set(hidden_stations)
+    hidden.update(sid for sid,owners in memberships.items() if overlay and not label_overrides.get(sid)
+                  and all(drawing_mode(lines[i].mode)=="road" for i in owners))
+    for sid in hidden:
+        markers.pop(sid,None)
     named = {sid:station for sid,station in stations.items()
-             if show_labels and sid not in minor_stops and sid not in hidden}
+             if label_overrides.get(sid,show_labels and sid not in minor_stops) and sid not in hidden}
     labels = place_labels(canvas,named,pixels,markers,strokes,(32,101,width-32,legend_y-20),memberships,font_size)
     for sid,(x,y) in pixels.items():
         if sid not in labels:

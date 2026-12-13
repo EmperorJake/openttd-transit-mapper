@@ -43,6 +43,30 @@ test('nonstop orders guide only the passing service and do not create transfers'
   assert.deepEqual(data.lines[0].calls,[0,3]);
   assert.deepEqual(data.byId.get(1).lines,[1]);
   assert.equal(geometry(data,{}).stops.length,3);
+  assert.deepEqual(data.lines[0].entries.map(s=>s.id),[0,1,2,3]);
+  assert.equal(data.lines[0].viaKinds[1],'Via');
+  assert.equal(data.lines[0].viaKinds[2],'Waypoint');
+  data.lines[0].shownVia=[2];
+  const geo=geometry(data,{labels:true});
+  assert.equal(geo.stops.length,4);
+  assert.equal(geo.services.get(data.byId.get(1)).length,1);
+  assert.match(mapContents(data,geo,{labels:true,fontSize:13}),/Station 2/);
+});
+
+test('station visibility trims the sample route and keeps name overrides separate',()=>{
+  const data=initialise(exampleNetwork()),line=data.lines[0];
+  const [a,b,c]=line.entries;
+  a.hidden=true;
+  c.nameMode='Hide';
+  const geo=geometry(data,{});
+  assert.equal(geo.routes.get(line)[0],b.id);
+  assert.ok(geo.paths.get(line).startsWith('M'+b.diagram.join(' ')));
+  assert.ok(!geo.stops.includes(a) && geo.stops.includes(c));
+  const svg=mapContents(data,geo,{labels:true,fontSize:13,badges:true});
+  assert.doesNotMatch(svg,/West End|>Museum<\/text>/);
+  assert.match(svg,/>Ashfield<\/text>/);
+  for (const s of line.entries.slice(1,-1)) s.hidden=true;
+  assert.ok(!geometry(data,{}).lines.includes(line));
 });
 
 test('invalid inputs fail without a partial map',()=>{
