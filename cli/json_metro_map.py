@@ -213,7 +213,7 @@ def order_legs(orders, calls):
         if not isinstance(target,str) or target not in labels:
             raise ValueError("conditional order has an unresolved jump target")
         jump = (labels[target],)
-        following[i] = jump if orders[i].get("condition-variable")=="unconditional" else following[i]+jump
+        following[i] = jump if orders[i].get("condition-variable")=="always" else following[i]+jump
 
     reachable = set()
     todo = [0]
